@@ -5,10 +5,15 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 keep_alive()
 
 # ================= الإعدادات =================
+# ⚠️ ضع التوكن الخاص بك هنا فقط
 BOT_TOKEN = '9182955173:AAHJGihew1WWGpDZWW32lZboBzFrzlTU0ZA' 
 ADMIN_ID = 7457589748
+
+# روابط القنوات والحسابات
 CHANNEL_USERNAME = 'x98lll'
 CHANNEL_LINK = 'https://t.me/x98lll'
+INSTAGRAM_LINK = 'https://www.instagram.com/x.98'
+TIKTOK_LINK = 'https://www.tiktok.com/@x.98lll'
 
 bot = telebot.TeleBot(BOT_TOKEN)
 
@@ -46,17 +51,37 @@ def check_subscription(user_id):
 def get_back_button(callback_data):
     return InlineKeyboardButton("⬅️ رجوع", callback_data=callback_data)
 
-# البداية والقائمة الرئيسية
+# البداية والقائمة الرئيسية (مع بوابة المتابعة)
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
     if not check_subscription(message.from_user.id):
-        markup = InlineKeyboardMarkup()
-        join_btn = InlineKeyboardButton("📢 اشترك في القناة أولاً", url=CHANNEL_LINK)
-        check_btn = InlineKeyboardButton("✅ تحقق من الاشتراك", callback_data="check")
-        markup.add(join_btn, check_btn)
-        bot.send_message(message.chat.id, "عذراً عزيزي، للاستفادة من خدماتنا يجب عليك الاشتراك في قناتنا أولاً:", reply_markup=markup)
+        markup = InlineKeyboardMarkup(row_width=1)
+        
+        join_tg = InlineKeyboardButton("📢 1. اشترك في قناة التليجرام", url=CHANNEL_LINK)
+        join_ig = InlineKeyboardButton("📸 2. تابعني على إنستغرام", url=INSTAGRAM_LINK)
+        join_tk = InlineKeyboardButton("🎵 3. تابعني على تيك توك", url=TIKTOK_LINK)
+        check_btn = InlineKeyboardButton("✅ لقد قمت بالخطوات الثلاث، تحقق", callback_data="check")
+        
+        markup.add(join_tg, join_ig, join_tk, check_btn)
+        
+        text = (f"أهلاً بك عزيزي <b>{message.from_user.first_name}</b> 👋\n\n"
+                "للاستفادة من خدمات بوت <b>أشز | ASHZ</b> 🚀، يجب عليك إكمال الخطوات التالية أولاً:\n"
+                "1️⃣ الاشتراك في قناة التليجرام.\n"
+                "2️⃣ متابعة حساب إنستغرام.\n"
+                "3️⃣ متابعة حساب تيك توك.\n\n"
+                "بعد إكمال الخطوات، اضغط على زر (تحقق) بالأسفل 👇")
+        
+        bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode='HTML')
     else:
         show_main_menu(message)
+
+@bot.callback_query_handler(func=lambda call: call.data == "check")
+def callback_check(call):
+    if check_subscription(call.from_user.id):
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+        show_main_menu(call.message)
+    else:
+        bot.answer_callback_query(call.id, "❌ لم تشترك في القناة بعد! يرجى الاشتراك في التليجرام ثم التحقق.", show_alert=True)
 
 def show_main_menu(message):
     markup = InlineKeyboardMarkup(row_width=2)
@@ -75,14 +100,6 @@ def show_main_menu(message):
             "اختر من القائمة أدناه للبدء:")
     
     bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode='HTML')
-
-@bot.callback_query_handler(func=lambda call: call.data == "check")
-def callback_check(call):
-    if check_subscription(call.from_user.id):
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-        show_main_menu(call.message)
-    else:
-        bot.answer_callback_query(call.id, "❌ لم تشترك في القناة بعد!", show_alert=True)
 
 # 1. قسم الخدمات
 @bot.callback_query_handler(func=lambda call: call.data == "menu_services")
@@ -191,17 +208,24 @@ def back_to_main(call):
 def forward_to_admin(message, request_type="رسالة عامة"):
     user = message.from_user
     
+    # معالجة إذا أرسل المستخدم صورة أو ملف بدون نص
+    user_text = message.text if message.text else "📎 [مرفق أو رسالة غير نصية]"
+    
     admin_text = (
         f"🔔 <b>إشعار جديد</b>\n\n"
         f"📌 <b>النوع:</b> {request_type}\n"
         f"👤 <b>من:</b> {user.first_name}\n"
         f"🆔 <b>اليوزر:</b> @{user.username if user.username else 'لا يوجد'}\n"
         f"🆔 <b>الآيدي:</b> <code>{user.id}</code>\n\n"
-        f"💬 <b>محتوى الرسالة:</b>\n{message.text}"
+        f"💬 <b>محتوى الرسالة:</b>\n{user_text}"
     )
     
     bot.send_message(ADMIN_ID, admin_text, parse_mode='HTML')
-    bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
+    try:
+        bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
+    except Exception:
+        pass
+        
     bot.send_message(message.chat.id, "✅ تم استلام طلبك وإرساله للإدارة. سيتم التواصل معك في أقرب وقت.")
     show_main_menu(message)
 
