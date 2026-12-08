@@ -1,404 +1,239 @@
-import telebot
+import json
+import os
 import sqlite3
 import time
-import re
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
-from keep_alive import keep_alive
+import telebot
 
-keep_alive()
+bot = telebot.TeleBot(os.environ["BOT_TOKEN"])
+ADMIN = 7457589748
+CHANNEL = "@x98lll"
 
-# ================= الإعدادات =================
-BOT_TOKEN = '9182955173:AAHJGihew1WWGpDZWW32lZboBzFrzlTU0ZA' 
-ADMIN_ID = 7457589748
-BOT_USERNAME = 'x98lll_bot' 
-CHANNEL_USERNAME = 'x98lll'
-CHANNEL_LINK = 'https://t.me/x98lll'
-INSTAGRAM_LINK = 'https://www.instagram.com/x.98'
-TIKTOK_LINK = 'https://www.tiktok.com/@x.98lll'
-SUPPORT_LINK = 'https://t.me/x98lll' 
+db = sqlite3.connect(os.getenv("DB_PATH", "ashz_max.db"), check_same_thread=False,
+                     isolation_level=None)
+db.execute("CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, user INTEGER,"
+           " kind TEXT, status TEXT DEFAULT '⏳ تم الاستلام 10%', rating INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS links(msg INTEGER PRIMARY KEY, user INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS chats(user INTEGER PRIMARY KEY)")
+state = {}
+SECTIONS = {"services": "الخدمات", "ver": "التوثيق", "check": "فحص الطلب",
+            "mine": "طلباتي", "me": "معلوماتي", "terms": "شروط الاستخدام",
+            "new": "طلب جديد"}
 
-bot = telebot.TeleBot(BOT_TOKEN)
+KINDS = {"srv": "🛒 خدمة (تصميم / إدارة حساب)", "rec": "👤 استرداد حساب",
+         "ver": "💎 توثيق حساب", "usr": "💳 يوزرات", "ads": "💰 إعلانات",
+         "sup": "📊 الدعم"}
 
-# ================= قاعدة البيانات =================
-def init_db():
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, points INTEGER DEFAULT 0, invited_by INTEGER)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, type TEXT, details TEXT, status TEXT, date TEXT)''')
-    conn.commit()
-    conn.close()
 
-init_db()
+def btn(text, data, style="primary"):
+    return {"text": text, "callback_data": data, "style": style}
 
-def get_user(user_id):
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("SELECT * FROM users WHERE id = ?", (user_id,))
-    user = c.fetchone()
-    conn.close()
-    return user
 
-def add_user(user_id, name, invited_by=None):
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("INSERT OR IGNORE INTO users (id, name, invited_by) VALUES (?, ?, ?)", (user_id, name, invited_by))
-    conn.commit()
-    conn.close()
+def kb(*rows):
+    return json.dumps({"inline_keyboard": list(rows)})
 
-def add_points(user_id, points):
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("UPDATE users SET points = points + ? WHERE id = ?", (points, user_id))
-    conn.commit()
-    conn.close()
 
-def add_order(user_id, order_type, details):
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    date_str = time.strftime("%Y-%m-%d %H:%M")
-    c.execute("INSERT INTO orders (user_id, type, details, status, date) VALUES (?, ?, ?, 'قيد الانتظار', ?)", (user_id, order_type, details, date_str))
-    order_id = c.lastrowid
-    conn.commit()
-    conn.close()
-    return order_id
+MENU = kb(
+    [btn("🛒 الخدمات", "services", "success")],
+    [btn("👤 استرداد حسابات", "new:rec")],
+    [btn("💎 توثيق الحسابات", "ver"), btn("💱 فحص الطلب", "check")],
+    [btn("💳 يوزرات ونقل", "new:usr"), btn("🪪 معلوماتي", "me")],
+    [btn("🔍 شروط الاستخدام", "terms"), btn("📅 طلباتي", "mine")],
+    [btn("💰 إعلانات", "new:ads"), btn("📊 الدعم / الوكيل", "new:sup")])
 
-# ================= الحالة =================
-user_state = {}
-admin_state = {}
 
-PAYMENT_METHODS = "💳 <b>طرق الدفع المعتمدة:</b>\n1️⃣ زين كاش: 07700000000\n2️⃣ آسيا حوالة: 07700000000\n\nبعد الدفع، ارفع صورة الإيصال هنا لإكمال الطلب."
+SERVICES = {"design": "🎨 تصميم منشورات", "video": "🎬 مونتاج فيديو",
+            "manage": "📱 إدارة حسابات"}
+BACK_ROW = [btn("↩️ رجوع", "menu", "danger")]
+BACK = kb(BACK_ROW)
 
-def check_subscription(user_id):
+
+def joined(user):
     try:
-        member = bot.get_chat_member(f"@{CHANNEL_USERNAME}", user_id)
-        return member.status in ['member', 'administrator', 'creator']
+        status = bot.get_chat_member(CHANNEL, user).status
+        return status in ("creator", "administrator", "member")
     except Exception:
         return False
 
-# ================= الواجهات الفخمة (Reply Keyboards) =================
-def main_menu_keyboard(user_id):
-    markup = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    
-    btn_services = KeyboardButton("🛍️ الخدمات")
-    btn_fund = KeyboardButton("📢 تمويل قناتك")
-    btn_collect = KeyboardButton("💎 جمع نقاط")
-    btn_transfer = KeyboardButton("🎁 تحويل نقاط")
-    btn_code = KeyboardButton("🎟️ استخدام كود")
-    btn_account = KeyboardButton("👤 الحساب")
-    btn_check = KeyboardButton("🔍 فحص الطلب")
-    btn_history = KeyboardButton("📜 طلباتي")
-    btn_charge = KeyboardButton("💰 شحن نقاط")
-    btn_status = KeyboardButton("📊 اكتمال الطلبات")
-    
-    btn_real_support = KeyboardButton("🥺 دعم حقيقي")
-    btn_tg_support = KeyboardButton("✈️ دعم التليجرام")
-    btn_terms = KeyboardButton("⚠️ شروط الاستخدام")
-    btn_daily = KeyboardButton("🎁 هدية يومية")
-    
-    markup.add(btn_services, btn_fund)
-    markup.add(btn_collect, btn_transfer)
-    markup.add(btn_code, btn_account)
-    markup.add(btn_check, btn_history)
-    markup.add(btn_charge, btn_status)
-    markup.add(btn_daily)
-    markup.add(btn_real_support, btn_tg_support)
-    markup.add(btn_terms)
-    
-    if user_id == ADMIN_ID:
-        markup.add(KeyboardButton("👨‍💻 لوحة الإدارة"))
-        
-    return markup
 
-def services_keyboard():
-    markup = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    
-    btn_free = KeyboardButton("🎁 الخدمات المجانية")
-    btn_premium = KeyboardButton("💎 تليجرام مميزين")
-    btn_tg = KeyboardButton("✈️ تليجرام")
-    btn_ig = KeyboardButton("📸 انستغرام")
-    btn_tk = KeyboardButton("🎵 تيك توك")
-    btn_yt = KeyboardButton("▶️ يوتيوب")
-    btn_fb = KeyboardButton("📘 فيسبوك")
-    btn_wa = KeyboardButton("🟢 واتساب")
-    btn_tw = KeyboardButton("✖️ تويتر")
-    btn_th = KeyboardButton("🧵 ثريدز")
-    btn_sn = KeyboardButton("👻 سناب")
-    btn_reactions = KeyboardButton("❤️ تفاعلات تليجرام")
-    
-    btn_back = KeyboardButton("⬅️ رجوع للقائمة الرئيسية")
-    
-    markup.add(btn_free)
-    markup.add(btn_premium, btn_tg)
-    markup.add(btn_ig, btn_tk)
-    markup.add(btn_yt, btn_fb)
-    markup.add(btn_wa, btn_tw)
-    markup.add(btn_th, btn_sn)
-    markup.add(btn_reactions)
-    markup.add(btn_back)
-    
-    return markup
+def show_menu(user):
+    if joined(user):
+        bot.send_message(user, "أهلاً بك في ᴀꜱʜᴢ ┆أَشز\nاختر من القائمة:", reply_markup=MENU)
+        return
+    bot.send_message(user, "اشترك في القناة أولاً، وتابعنا:\n"
+                     "https://instagram.com/x.98\nhttps://tiktok.com/@x.98lll",
+                     reply_markup=kb(
+                         [{"text": "📢 القناة", "url": "https://t.me/x98lll"}],
+                         [btn("✅ تحققت", "menu", "success")]))
 
-# ================= البداية والتحقق =================
-@bot.message_handler(commands=['start'])
-def send_welcome(message):
-    args = message.text.split()
-    invited_by = None
-    if len(args) > 1 and args[1].isdigit():
-        invited_by = int(args[1])
-        if invited_by != message.from_user.id:
-            add_points(invited_by, 50)
 
-    add_user(message.from_user.id, message.from_user.first_name, invited_by)
+history, frozen = {}, {}
 
-    if not check_subscription(message.from_user.id):
-        markup = InlineKeyboardMarkup(row_width=1)
-        markup.add(
-            InlineKeyboardButton("📢 1. اشترك في قناة التليجرام", url=CHANNEL_LINK),
-            InlineKeyboardButton("📸 2. تابعني على إنستغرام", url=INSTAGRAM_LINK),
-            InlineKeyboardButton("🎵 3. تابعني على تيك توك", url=TIKTOK_LINK),
-            InlineKeyboardButton("✅ تحقق", callback_data="check")
-        )
-        bot.send_message(message.chat.id, "⚠️ يجب إكمال الخطوات الثلاث أولاً لاستخدام البوت:", reply_markup=markup)
+
+def is_spam(update):
+    # أكثر من 8 رسائل أو ضغطات خلال 10 ثوانٍ = تجميد دقيقة
+    user, now = update.from_user.id, time.time()
+    if user == ADMIN:
+        return False
+    if frozen.get(user, 0) > now:
+        return True
+    history[user] = [t for t in history.get(user, []) if now - t < 10] + [now]
+    if len(history[user]) <= 8:
+        return False
+    frozen[user] = now + 60
+    bot.send_message(user, "⛔ طلبات كثيرة، انتظر دقيقة.")
+    return True
+
+
+# يجب أن يبقى هذان المعالجان قبل بقية المعالجات
+@bot.message_handler(func=is_spam, chat_types=["private"],
+                     content_types=["text", "photo", "voice", "video", "document"])
+def block_messages(m):
+    pass
+
+
+@bot.callback_query_handler(func=is_spam)
+def block_clicks(c):
+    bot.answer_callback_query(c.id, "انتظر قليلاً ⏳")
+
+
+@bot.message_handler(commands=["start", "cancel"], chat_types=["private"])
+def start(m):
+    state.pop(m.from_user.id, None)
+    show_menu(m.from_user.id)
+
+
+@bot.callback_query_handler(func=lambda c: True)
+def clicks(c):
+    user = c.from_user.id
+    action, _, value = c.data.partition(":")
+    bot.answer_callback_query(c.id)
+
+    if action == "st" and user == ADMIN:
+        oid, code = value.split(":")
+        status = {"w": "⚙️ جاري التنفيذ 50%", "d": "✅ مكتمل 100%", "x": "❌ مرفوض"}[code]
+        row = db.execute("SELECT user FROM requests WHERE id=?", (oid,)).fetchone()
+        if row:
+            db.execute("UPDATE requests SET status=? WHERE id=?", (status, oid))
+            stars = kb([btn(f"{n}⭐", f"rate:{oid}:{n}") for n in range(1, 6)])
+            bot.send_message(row[0], f"طلبك #{oid}: {status}",
+                             reply_markup=stars if code == "d" else None)
+            bot.send_message(ADMIN, f"تم تحديث #{oid}: {status}")
+        return
+    if action == "rate":
+        oid, n = value.split(":")
+        db.execute("UPDATE requests SET rating=? WHERE id=? AND user=?", (n, oid, user))
+        bot.send_message(user, "شكراً لتقييمك 🌟")
+        bot.send_message(ADMIN, f"تقييم الطلب #{oid}: {n}/5")
+        return
+
+    state.pop(user, None)
+    if user != ADMIN and action in SECTIONS and joined(user):
+        section = SECTIONS[action]
+        if action == "new":
+            section += ": " + KINDS[value.split(":")[0]]
+        note = bot.send_message(
+            ADMIN, f"🔔 {c.from_user.first_name} (@{c.from_user.username}) | {user}\n"
+            f"ضغط على: {section}\nاعمل Reply للتواصل معه.")
+        db.execute("INSERT OR REPLACE INTO links VALUES(?,?)", (note.message_id, user))
+    if action == "menu" or not joined(user):
+        show_menu(user)
+    elif action == "services":
+        bot.send_message(user, "🤩 | مرحباً بك في قسم : الخدمات\n🟩 | اختر ما تريد ⬇️",
+                         reply_markup=kb(*[[btn(name, f"new:srv:{key}")]
+                                           for key, name in SERVICES.items()], BACK_ROW))
+    elif action == "ver":
+        bot.send_message(user, "التوثيق يتم عبر الطرق الرسمية، والموافقة بيد المنصة.\n"
+                         "اختر المدة:", reply_markup=kb(
+                             [btn("شهر", "new:ver:1"), btn("شهرين", "new:ver:2"),
+                              btn("3 أشهر", "new:ver:3")], BACK_ROW))
+    elif action == "new":
+        kind, _, months = value.partition(":")
+        state[user] = {"kind": kind, "step": "text", "months": months}
+        bot.send_message(user, "أرسل اليوزر والرابط وشرح طلبك برسالة واحدة.\n"
+                         "⚠️ لا ترسل كلمة المرور أو رمز التحقق.\nللإلغاء: /cancel", reply_markup=BACK)
+    elif action == "check":
+        state[user] = {"step": "check"}
+        bot.send_message(user, "🔎 | أرسل رقم الطلب", reply_markup=BACK)
+    elif action == "mine":
+        rows = db.execute("SELECT id,kind,status FROM requests WHERE user=?"
+                          " ORDER BY id DESC LIMIT 10", (user,)).fetchall()
+        text = "\n".join(f"#{i} {KINDS[k]}: {s}" for i, k, s in rows)
+        bot.send_message(user, text or "لا توجد طلبات بعد.")
+    elif action == "me":
+        count = db.execute("SELECT COUNT(*) FROM requests WHERE user=?", (user,)).fetchone()[0]
+        bot.send_message(user, f"🪪 الآيدي: {user}\nعدد طلباتك: {count}")
+    elif action == "terms":
+        bot.send_message(user, "• لا نطلب كلمات المرور أو رموز التحقق.\n"
+                         "• الاسترداد والتوثيق غير مضمونين، والقرار للمنصة.\n"
+                         "• نخدم صاحب الحساب فقط.\n• اتفق على السعر قبل الدفع.")
+
+
+def to_admin(user, message_id):
+    sent = bot.copy_message(ADMIN, user, message_id)
+    db.execute("INSERT OR REPLACE INTO links VALUES(?,?)", (sent.message_id, user))
+
+
+def create_request(m, data):
+    user = m.from_user.id
+    oid = db.execute("INSERT INTO requests(user,kind) VALUES(?,?)",
+                     (user, data["kind"])).lastrowid
+    extra = data["months"]
+    if extra in SERVICES:
+        months = f"\nالخدمة: {SERVICES[extra]}"
     else:
-        show_main_menu(message)
+        months = f"\nالمدة (أشهر): {extra}" if extra else ""
+    info = bot.send_message(
+        ADMIN, f"🔔 طلب #{oid}: {KINDS[data['kind']]}{months}\n"
+        f"{m.from_user.first_name} (@{m.from_user.username}) | {user}\n\n"
+        f"{data['text']}\n\nاعمل Reply على هذه الرسالة للرد.",
+        reply_markup=kb([btn("⚙️ قبول", f"st:{oid}:w"),
+                         btn("✅ مكتمل", f"st:{oid}:d", "success"),
+                         btn("❌ رفض", f"st:{oid}:x", "danger")]))
+    db.execute("INSERT OR REPLACE INTO links VALUES(?,?)", (info.message_id, user))
+    if m.content_type == "photo":
+        to_admin(user, m.message_id)
+    bot.send_message(user, f"✅ وصل طلبك، رقمه #{oid}. سنتواصل معك هنا.")
 
-@bot.callback_query_handler(func=lambda call: call.data == "check")
-def callback_check(call):
-    if check_subscription(call.from_user.id):
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-        show_main_menu(call.message)
+
+@bot.message_handler(content_types=["text", "photo", "voice", "video", "document"],
+                     chat_types=["private"])
+def messages(m):
+    user = m.from_user.id
+    if user == ADMIN and m.reply_to_message:
+        row = db.execute("SELECT user FROM links WHERE msg=?",
+                         (m.reply_to_message.message_id,)).fetchone()
+        if row:
+            bot.copy_message(row[0], ADMIN, m.message_id)
+            db.execute("INSERT OR IGNORE INTO chats VALUES(?)", (row[0],))
+            bot.reply_to(m, "✅ وصل ردك")
+            return
+    data = state.get(user)
+    if not data:
+        has_request = db.execute("SELECT 1 FROM requests WHERE user=? UNION "
+                                 "SELECT 1 FROM chats WHERE user=?", (user, user)).fetchone()
+        if user != ADMIN and has_request and joined(user):
+            to_admin(user, m.message_id)
+        else:
+            show_menu(user)
+    elif data["step"] == "check":
+        row = db.execute("SELECT status FROM requests WHERE id=? AND user=?",
+                         ((m.text or "").lstrip("#"), user)).fetchone()
+        state.pop(user)
+        bot.send_message(user, row[0] if row else "لم أجد هذا الطلب.")
+    elif data["step"] == "text":
+        if not m.text:
+            bot.send_message(user, "أرسل التفاصيل كتابةً أولاً.")
+            return
+        data["text"] = m.text[:3000]
+        if data["kind"] in ("rec", "ver"):
+            data["step"] = "photo"
+            bot.send_message(user, "الآن أرسل لقطة شاشة للحساب:")
+        else:
+            create_request(m, state.pop(user))
+    elif m.content_type == "photo":
+        create_request(m, state.pop(user))
     else:
-        bot.answer_callback_query(call.id, "❌ لم تشترك في القناة بعد! يرجى الاشتراك ثم التحقق.", show_alert=True)
+        bot.send_message(user, "أرسل صورة (سكرين) من فضلك.")
 
-def show_main_menu(message):
-    user = get_user(message.from_user.id)
-    points = user[2] if user else 0
-    text = (f"أهلاً بك في بوت <b>أشز | ASHZ</b> 🚀\n"
-            f"🆔 ايديك: <code>{message.from_user.id}</code>\n"
-            f"💎 عدد نقاطك: {points} نقطة\n\n"
-            "اختر من القائمة أدناه:")
-    bot.send_message(message.chat.id, text, reply_markup=main_menu_keyboard(message.from_user.id), parse_mode='HTML')
 
-# ================= أزرار القائمة الرئيسية =================
-@bot.message_handler(func=lambda message: message.text == "🛍️ الخدمات")
-def menu_services_handler(message):
-    bot.send_message(message.chat.id, "اهلاً بك في قسم الخدمات، اختر المنصة:", reply_markup=services_keyboard())
-
-@bot.message_handler(func=lambda message: message.text == "⬅️ رجوع للقائمة الرئيسية")
-def back_to_main_handler(message):
-    show_main_menu(message)
-
-@bot.message_handler(func=lambda message: message.text == "👤 الحساب")
-def account_handler(message):
-    user = get_user(message.from_user.id)
-    points = user[2] if user else 0
-    ref_link = f"https://t.me/{BOT_USERNAME}?start={message.from_user.id}"
-    
-    text = (f"👤 <b>حسابك:</b>\n"
-            f"🆔 الآيدي: <code>{message.from_user.id}</code>\n"
-            f"🌟 نقاطك الحالية: <b>{points}</b>\n\n"
-            f"🎁 <b>نظام الإحالة:</b>\n"
-            f"شارك الرابط التالي وستحصل على 50 نقطة لكل صديق ينضم:\n"
-            f"<code>{ref_link}</code>")
-    bot.send_message(message.chat.id, text, parse_mode='HTML')
-
-@bot.message_handler(func=lambda message: message.text == "📜 طلباتي")
-def history_handler(message):
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("SELECT id, type, status, date FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 5", (message.from_user.id,))
-    rows = c.fetchall()
-    conn.close()
-    
-    if not rows: 
-        text = "📜 لا يوجد لديك طلبات سابقة."
-    else:
-        text = "📜 <b>آخر 5 طلبات:</b>\n\n"
-        for r in rows: 
-            text += f"🔹 رقم الطلب: <code>{r[0]}</code>\nالخدمة: {r[1]}\nالحالة: <b>{r[2]}</b>\nالتاريخ: {r[3]}\n\n"
-    
-    bot.send_message(message.chat.id, text, parse_mode='HTML')
-
-@bot.message_handler(func=lambda message: message.text == "🔍 فحص الطلب")
-def check_order_handler(message):
-    msg = bot.send_message(message.chat.id, "🔍 يرجى إرسال رقم الطلب للفحص:")
-    bot.register_next_step_handler(msg, process_order_check)
-
-def process_order_check(message):
-    order_id = message.text.strip()
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("SELECT status FROM orders WHERE id = ? AND user_id = ?", (order_id, message.from_user.id))
-    res = c.fetchone()
-    conn.close()
-    
-    if res:
-        bot.send_message(message.chat.id, f"✅ حالة طلبك رقم ({order_id}):\n<b>{res[0]}</b>", parse_mode='HTML')
-    else:
-        bot.send_message(message.chat.id, "❌ لم يتم العثور على طلب بهذا الرقم يخص حسابك.")
-    show_main_menu(message)
-
-@bot.message_handler(func=lambda message: message.text in ["🥺 دعم حقيقي", "✈️ دعم التليجرام"])
-def support_handler(message):
-    bot.send_message(message.chat.id, f"💬 للتواصل مع الدعم الفني المباشر، يرجى مراسلة المدير:\n{SUPPORT_LINK}")
-
-@bot.message_handler(func=lambda message: message.text == "⚠️ شروط الاستخدام")
-def terms_handler(message):
-    text = "⚠️ <b>شروط الاستخدام:</b>\n\n1. البوت غير مسؤول عن أي ضرر يلحق بالحساب.\n2. يمنع استخدام البوت لأغراض مخالفة.\n3. الدفع يتم عبر الإيصالات المعتمدة.\n4. في حالة رفض الطلب، يتم تعويضك بالنقاط."
-    bot.send_message(message.chat.id, text, parse_mode='HTML')
-
-# ================= طلب الخدمات ورفع الإيصال =================
-@bot.message_handler(func=lambda message: message.text in [
-    "🎁 الخدمات المجانية", "💎 تليجرام مميزين", "✈️ تليجرام", "📸 انستغرام", 
-    "🎵 تيك توك", "▶️ يوتيوب", "📘 فيسبوك", "🟢 واتساب", "✖️ تويتر", 
-    "🧵 ثريدز", "👻 سناب", "❤️ تفاعلات تليجرام"
-])
-def service_selected(message):
-    service_name = message.text
-    user_state[message.from_user.id] = service_name
-    
-    msg = bot.send_message(message.chat.id, f"✅ اخترت قسم: <b>{service_name}</b>\n\nيرجى إرسال تفاصيل طلبك (نوع الخدمة، الرابط أو اليوزر، والكمية المطلوبة):", parse_mode='HTML')
-    bot.register_next_step_handler(msg, ask_for_receipt)
-
-def ask_for_receipt(message):
-    details = message.text
-    user_state[message.from_user.id + 1] = details 
-    
-    msg = bot.send_message(message.chat.id, f"✅ تم تسجيل التفاصيل.\n\n{PAYMENT_METHODS}", parse_mode='HTML')
-    bot.register_next_step_handler(msg, receive_receipt)
-
-def receive_receipt(message):
-    if not message.photo:
-        bot.send_message(message.chat.id, "❌ يرجى إرسال صورة الإيصال (Screenshot).")
-        return show_main_menu(message)
-    
-    user_id = message.from_user.id
-    details = user_state.get(user_id + 1, "غير محدد")
-    request_type = user_state.get(user_id, "طلب خدمة")
-    
-    order_id = add_order(user_id, request_type, details)
-    add_points(user_id, 10)
-    
-    user_state.pop(user_id, None)
-    user_state.pop(user_id + 1, None)
-
-    bot.send_message(message.chat.id, f"✅ تم استلام طلبك بنجاح!\nرقم طلبك هو: <code>{order_id}</code>\nسيتم مراجعته من قبل الإدارة.", parse_mode='HTML')
-    
-    admin_msg = f"🔔 <b>طلب جديد + إيصال دفع</b>\n\n🆔 الطلب: <code>{order_id}</code>\n📌 النوع: {request_type}\n📝 التفاصيل: {details}\n👤 من: {message.from_user.first_name}\n🆔 المستخدم: <code>{user_id}</code>"
-    bot.send_message(ADMIN_ID, admin_msg, parse_mode='HTML')
-    bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
-    
-    show_main_menu(message)
-
-# ================= لوحة الإدارة =================
-@bot.message_handler(func=lambda message: message.text == "👨‍💻 لوحة الإدارة" and message.from_user.id == ADMIN_ID)
-def admin_panel_handler(message):
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM users")
-    users_count = c.fetchone()[0]
-    c.execute("SELECT COUNT(*) FROM orders")
-    orders_count = c.fetchone()[0]
-    conn.close()
-    
-    markup = InlineKeyboardMarkup(row_width=1)
-    markup.add(InlineKeyboardButton("📢 إرسال إذاعة للكل", callback_data="admin_broadcast"))
-    markup.add(InlineKeyboardButton("⚙️ إدارة الطلبات (قيد الانتظار)", callback_data="admin_orders"))
-    
-    text = f"👨‍💻 <b>لوحة التحكم</b>\n\n👥 المستخدمين: {users_count}\n📦 الطلبات: {orders_count}"
-    bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode='HTML')
-
-@bot.callback_query_handler(func=lambda call: call.data == "admin_broadcast" and call.from_user.id == ADMIN_ID)
-def admin_broadcast(call):
-    admin_state[ADMIN_ID] = 'broadcasting'
-    bot.send_message(ADMIN_ID, "✍️ أرسل الآن الرسالة للإذاعة:")
-
-@bot.message_handler(func=lambda message: message.chat.id == ADMIN_ID and admin_state.get(ADMIN_ID) == 'broadcasting')
-def do_broadcast(message):
-    admin_state[ADMIN_ID] = None
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("SELECT id FROM users")
-    users = c.fetchall()
-    conn.close()
-    
-    count = 0
-    for user in users:
-        try:
-            bot.send_message(user[0], f"📢 <b>إعلان:</b>\n\n{message.text}", parse_mode='HTML')
-            count += 1
-        except: pass
-    bot.send_message(ADMIN_ID, f"✅ تم الإرسال لـ {count} مستخدم.")
-
-@bot.callback_query_handler(func=lambda call: call.data == "admin_orders" and call.from_user.id == ADMIN_ID)
-def admin_orders(call):
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("SELECT id, type FROM orders WHERE status = 'قيد الانتظار' ORDER BY id ASC LIMIT 10")
-    orders = c.fetchall()
-    conn.close()
-    
-    markup = InlineKeyboardMarkup(row_width=1)
-    if not orders:
-        markup.add(InlineKeyboardButton("لا توجد طلبات قيد الانتظار", callback_data="no_orders"))
-    else:
-        for o in orders:
-            markup.add(InlineKeyboardButton(f"طلب #{o[0]} - {o[1][:15]}", callback_data=f"manage_ord_{o[0]}"))
-    
-    bot.edit_message_text("⚙️ اختر طلباً لإدارته:", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode='HTML')
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("manage_ord_") and call.from_user.id == ADMIN_ID)
-def manage_order(call):
-    order_id = call.data.split("_")[2]
-    markup = InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        InlineKeyboardButton("✅ مكتمل", callback_data=f"ord_done_{order_id}"),
-        InlineKeyboardButton("❌ رفض", callback_data=f"ord_rej_{order_id}")
-    )
-    markup.add(InlineKeyboardButton("⬅️ رجوع", callback_data="admin_orders"))
-    bot.edit_message_text(f"إدارة الطلب #{order_id}، ماذا تريد أن تفعل؟", call.message.chat.id, call.message.message_id, reply_markup=markup)
-
-@bot.callback_query_handler(func=lambda call: (call.data.startswith("ord_done_") or call.data.startswith("ord_rej_")) and call.from_user.id == ADMIN_ID)
-def update_order_status(call):
-    parts = call.data.split("_")
-    status = "مكتمل ✅" if parts[1] == "done" else "مرفوض ❌"
-    order_id = parts[2]
-    
-    conn = sqlite3.connect('ashz_max.db')
-    c = conn.cursor()
-    c.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
-    c.execute("SELECT user_id, type FROM orders WHERE id = ?", (order_id,))
-    order_info = c.fetchone()
-    conn.commit()
-    conn.close()
-    
-    if order_info:
-        try:
-            bot.send_message(order_info[0], f"🔔 <b>تحديث بخصوص طلبك:</b>\n\nطلبك رقم <code>{order_id}</code> ({order_info[1]})\nالحالة الجديدة: <b>{status}</b>", parse_mode='HTML')
-        except: pass
-
-    bot.answer_callback_query(call.id, "تم التحديث وإشعار الزبون.")
-    admin_orders(call)
-
-# ================= الردود التلقائية والتحويل =================
-@bot.message_handler(func=lambda message: message.chat.id == ADMIN_ID and message.reply_to_message)
-def admin_reply(message):
-    try:
-        if message.reply_to_message.forward_from:
-            client_id = message.reply_to_message.forward_from.id
-            bot.send_message(client_id, f"📩 <b>رد الإدارة:</b>\n\n{message.text}", parse_mode='HTML')
-    except: pass
-
-@bot.message_handler(func=lambda message: message.chat.id != ADMIN_ID and not message.text.startswith('/'))
-def auto_replies(message):
-    if message.from_user.id in user_state:
-        return # تجنب التعارض مع عمليات الشراء
-    
-    text = message.text.lower() if message.text else ""
-    if "سلام" in text or "هلا" in text or "مرحبا" in text:
-        bot.reply_to(message, "وعليكم السلام ورحمة الله 🌿\nأهلاً بك في بوت أشز. اختر من القائمة للبدء.")
-    elif "بوت" in text:
-        bot.reply_to(message, "لتصفح الخدمات اضغط على زر (🛍️ الخدمات) في الأسفل.")
-
-print("بوت أشز الشامل يعمل الآن...")
 bot.infinity_polling()
