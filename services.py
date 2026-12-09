@@ -3,7 +3,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import db
-from handlers.common import show
+from common import show
 from keyboards import back_home
 
 router = Router()
