@@ -6,7 +6,8 @@ from aiogram.client.default import DefaultBotProperties
 
 import config
 import db
-from handlers import common, services
+import common
+import services
 from middlewares import AccessMiddleware
 
 
