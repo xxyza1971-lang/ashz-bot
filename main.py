@@ -1,22 +1,34 @@
-
+# -*- coding: utf-8 -*-
 """
-ᴀꜱʜᴢ ┆أَشز - Telegram Bot (النسخة النهائية)
+ᴀꜱʜᴢ ┆أَشز - Telegram Bot (الدفعة الأولى: الأمان والأساس)
 المكتبة: pyTelegramBotAPI  |  قاعدة البيانات: SQLite
 
 متغيرات البيئة (Railway -> Variables):
     BOT_TOKEN       توكن البوت (مطلوب)
-    ADMIN_ID        آيدي الأدمن (الافتراضي 7457589748)
+    ADMIN_ID        آيدي الأدمن الرئيسي
+    ADMIN_IDS       آيديات أدمن إضافيين مفصولة بفاصلة (اختياري)
     ADMIN_USERNAME  يوزرك بدون @ (لزر «تواصل معي»)
     PAY_INFO        نص بيانات الدفع (ماستر / آسيا)
-    DB_PATH         مسار قاعدة البيانات
+    DB_PATH         مسار قاعدة البيانات (يفضل /data/ashz.db مع Volume)
     REFERRAL_POINTS نقاط الإحالة (الافتراضي 5)
+
+أوامر الأدمن:
+    /admin                      لوحة الأدمن
+    /ban <آيدي>  /unban <آيدي>  حظر / فك حظر
+    /hours <من> <إلى>           أوقات العمل بتوقيت العراق (مثال: /hours 10 23)
+    /hours off                  إلغاء أوقات العمل
+    /store open|close           فتح / غلق المتجر
+    /backup                     نسخة احتياطية الآن
+    /addbalance <آيدي> <مبلغ>   /addpoints <آيدي> <نقاط>
 """
 
 import os
 import time
 import sqlite3
 import logging
+import tempfile
 import threading
+from datetime import datetime, timedelta, timezone
 
 import telebot
 from telebot import types
@@ -34,8 +46,22 @@ PAY_INFO = os.getenv(
     "💳 طرق الدفع: ماستر / آسيا\nتواصل مع الإدارة للحصول على رقم الدفع.",
 )
 
+ADMINS = {ADMIN_ID}
+for _x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(","):
+    if _x.lstrip("-").isdigit():
+        ADMINS.add(int(_x))
+
+
+def is_admin(uid):
+    return uid in ADMINS
+
+
 # قنوات الاشتراك الإجباري (البوت لازم يكون أدمن فيها)
 CHANNELS = ["@x98lll", "@ioxill", "@k45ii"]
+
+IRAQ_TZ = timezone(timedelta(hours=3))
+RATE_LIMIT = 8      # أقصى عدد ضغطات
+RATE_WINDOW = 10    # خلال كم ثانية
 
 if not TOKEN:
     raise SystemExit("ضع BOT_TOKEN في متغيرات البيئة")
@@ -64,6 +90,9 @@ FREE_TEXT = (
     "تواصل معي لمعرفة الخدمات المجانية المتاحة حالياً."
 )
 
+BANNED_TEXT = "🚫 تم حظرك من استخدام البوت."
+CLOSED_TEXT = "🔴 المتجر مغلق حالياً، نعود قريباً بإذن الله."
+
 # أسماء المنصات
 NAMES = {
     "instagram": "📸 إنستغرام",
@@ -79,7 +108,6 @@ NAMES = {
     "tg_reactions": "💗 تفاعلات تيليجرام",
 }
 
-# ترتيب أزرار كل قسم
 VERIFY_ORDER = ["instagram", "facebook", "whatsapp", "telegram", "twitter", "snapchat", "tiktok", "threads"]
 ADS_ORDER = ["telegram", "tiktok", "instagram", "youtube", "facebook", "whatsapp", "twitter", "threads", "snapchat"]
 RECOVER_ORDER = ["instagram", "facebook", "tiktok", "snapchat", "telegram", "whatsapp", "twitter", "threads"]
@@ -100,10 +128,8 @@ VERIFY = {
     "tiktok": None,
 }
 
-# أنواع مشاكل استرداد الحسابات
 RECOVER_TYPES = ["مسروق", "مخترق", "معطل", "طعن", "نوع الباند"]
 
-# خطوات النماذج: (المفتاح، السؤال، النوع)
 FLOWS = {
     "fund": [
         ("link", "🔗 أرسل رابط قناتك:", "text"),
@@ -145,6 +171,9 @@ STATUS_AR = {
 
 # ───────────────────────── قاعدة البيانات ─────────────────────────
 _lock = threading.Lock()
+_db_dir = os.path.dirname(DB_PATH)
+if _db_dir:
+    os.makedirs(_db_dir, exist_ok=True)
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 conn.row_factory = sqlite3.Row
 
@@ -186,9 +215,20 @@ def init_db():
         )""",
         commit=True,
     )
+    q("CREATE TABLE IF NOT EXISTS banned(user_id INTEGER PRIMARY KEY)", commit=True)
+    q("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)", commit=True)
 
 
 init_db()
+
+
+def get_setting(key, default=""):
+    row = q("SELECT value FROM settings WHERE key=?", (key,), one=True)
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    q("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, str(value)), commit=True)
 
 
 def upsert_user(user, referred_by=None):
@@ -215,9 +255,104 @@ def done_count():
     return q("SELECT COUNT(*) c FROM orders WHERE status='done'", one=True)["c"]
 
 
+# ───────────────────────── الحظر والإغلاق وأوقات العمل ─────────────────────────
+def is_banned(uid):
+    return q("SELECT 1 FROM banned WHERE user_id=?", (uid,), one=True) is not None
+
+
+def store_open():
+    return get_setting("store_open", "1") == "1"
+
+
+def gate(uid):
+    """يرجع نص المنع إن كان المستخدم ممنوعاً، وإلا None."""
+    if is_admin(uid):
+        return None
+    if is_banned(uid):
+        return BANNED_TEXT
+    if not store_open():
+        return CLOSED_TEXT
+    return None
+
+
+def parse_hours():
+    v = get_setting("hours", "")
+    try:
+        a, b = v.split("-")
+        return int(a), int(b)
+    except Exception:
+        return None
+
+
+def in_work_hours():
+    h = parse_hours()
+    if not h:
+        return True
+    a, b = h
+    if a == b:
+        return True
+    now = datetime.now(IRAQ_TZ).hour
+    return (a <= now < b) if a < b else (now >= a or now < b)
+
+
+def hours_notice():
+    if in_work_hours():
+        return ""
+    a, b = parse_hours()
+    return (
+        f"\n\n⏰ نحن خارج أوقات العمل حالياً (من {a}:00 إلى {b}:00 بتوقيت العراق). "
+        "سنرد عليك قريباً."
+    )
+
+
+_hits = {}
+
+
+def rate_limited(uid):
+    if is_admin(uid):
+        return False
+    now = time.time()
+    arr = [t for t in _hits.get(uid, []) if now - t < RATE_WINDOW]
+    arr.append(now)
+    _hits[uid] = arr
+    return len(arr) > RATE_LIMIT
+
+
+# ───────────────────────── النسخ الاحتياطي ─────────────────────────
+def make_backup_file():
+    path = os.path.join(tempfile.gettempdir(), f"ashz_backup_{time.strftime('%Y%m%d_%H%M')}.db")
+    with _lock:
+        dest = sqlite3.connect(path)
+        conn.backup(dest)
+        dest.close()
+    return path
+
+
+def send_backup(chat_id):
+    path = make_backup_file()
+    try:
+        with open(path, "rb") as f:
+            bot.send_document(chat_id, f, caption="💾 نسخة احتياطية من قاعدة البيانات")
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def backup_loop():
+    time.sleep(300)
+    while True:
+        try:
+            send_backup(ADMIN_ID)
+        except Exception as e:
+            logging.error("فشل النسخ الاحتياطي: %s", e)
+        time.sleep(24 * 3600)
+
+
 # ───────────────────────── الاشتراك الإجباري ─────────────────────────
 def missing_channels(user_id):
-    if user_id == ADMIN_ID:
+    if is_admin(user_id):
         return []
     missing = []
     for ch in CHANNELS:
@@ -345,35 +480,32 @@ def user_line(u):
 
 
 def notify_admin(text, kb, photo=None):
-    try:
-        if photo and len(text) <= 1000:
-            bot.send_photo(ADMIN_ID, photo, caption=text, reply_markup=kb)
-        else:
-            bot.send_message(ADMIN_ID, text, reply_markup=kb)
-            if photo:
-                bot.send_photo(ADMIN_ID, photo)
-    except Exception as e:
-        logging.error("تعذر إشعار الأدمن: %s", e)
+    for aid in ADMINS:
+        try:
+            if photo and len(text) <= 1000:
+                bot.send_photo(aid, photo, caption=text, reply_markup=kb)
+            else:
+                bot.send_message(aid, text, reply_markup=kb)
+                if photo:
+                    bot.send_photo(aid, photo)
+        except Exception as e:
+            logging.error("تعذر إشعار الأدمن %s: %s", aid, e)
 
 
-def order_admin_action(call, action, order_id):
-    if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(call.id, "غير مصرح", show_alert=True)
-        return
+def finalize_order(order_id, action, ref, reason=None):
     order = q("SELECT * FROM orders WHERE id=?", (order_id,), one=True)
     if not order:
-        bot.answer_callback_query(call.id, "الطلب غير موجود", show_alert=True)
         return
-
     new_status = {"accept": "accepted", "reject": "rejected", "done": "done"}[action]
     q("UPDATE orders SET status=? WHERE id=?", (new_status, order_id), commit=True)
-    bot.answer_callback_query(call.id, STATUS_AR[new_status])
 
     notify = {
         "accept": f"✅ تم قبول طلبك #{order_id} وجاري التنفيذ.",
-        "reject": f"❌ تم رفض طلبك #{order_id}. تواصل معي لمعرفة السبب.",
+        "reject": f"❌ تم رفض طلبك #{order_id}.",
         "done": f"🎉 تم إنجاز طلبك #{order_id}. شكراً لثقتك بنا!",
     }[action]
+    if action == "reject":
+        notify += f"\nالسبب: {reason}" if reason else "\nتواصل معي لمعرفة السبب."
     try:
         bot.send_message(order["user_id"], notify)
     except Exception:
@@ -384,15 +516,57 @@ def order_admin_action(call, action, order_id):
         kb = types.InlineKeyboardMarkup()
         kb.add(types.InlineKeyboardButton("✔️ تم الإنجاز", callback_data=f"ord:done:{order_id}"))
 
-    base = (call.message.caption or call.message.text or "").split("\n\nالحالة:")[0]
-    new_text = f"{base}\n\nالحالة: {STATUS_AR[new_status]}"
+    new_text = f"{ref['base']}\n\nالحالة: {STATUS_AR[new_status]}"
+    if reason:
+        new_text += f"\nالسبب: {reason}"
     try:
-        if call.message.content_type == "text":
-            bot.edit_message_text(new_text, call.message.chat.id, call.message.message_id, reply_markup=kb)
+        if ref["ctype"] == "text":
+            bot.edit_message_text(new_text[:4000], ref["chat_id"], ref["message_id"], reply_markup=kb)
         else:
-            bot.edit_message_caption(new_text, call.message.chat.id, call.message.message_id, reply_markup=kb)
+            bot.edit_message_caption(new_text[:1024], ref["chat_id"], ref["message_id"], reply_markup=kb)
     except Exception:
         pass
+
+
+def order_admin_action(call, action, order_id):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "غير مصرح", show_alert=True)
+        return
+    if not q("SELECT 1 FROM orders WHERE id=?", (order_id,), one=True):
+        bot.answer_callback_query(call.id, "الطلب غير موجود", show_alert=True)
+        return
+
+    base = (call.message.caption or call.message.text or "").split("\n\nالحالة:")[0]
+    ref = {
+        "chat_id": call.message.chat.id,
+        "message_id": call.message.message_id,
+        "ctype": call.message.content_type,
+        "base": base,
+    }
+
+    if action == "reject":
+        bot.answer_callback_query(call.id)
+        msg = bot.send_message(
+            call.message.chat.id,
+            f"✍️ اكتب سبب رفض الطلب #{order_id}\n(أو أرسل - لرفضه بدون سبب، أو /cancel للتراجع)",
+        )
+        bot.register_next_step_handler(msg, got_reject_reason, order_id, ref)
+        return
+
+    bot.answer_callback_query(call.id, {"accept": "✅ تم القبول", "done": "✅ تم الإنجاز"}[action])
+    finalize_order(order_id, action, ref)
+
+
+def got_reject_reason(message, order_id, ref):
+    if not is_admin(message.from_user.id):
+        return
+    if not message.text or message.text.startswith("/"):
+        bot.send_message(message.chat.id, "تم التراجع، لم يُرفض الطلب.")
+        return
+    txt = message.text.strip()
+    reason = None if txt == "-" else txt[:200]
+    finalize_order(order_id, "reject", ref, reason)
+    bot.send_message(message.chat.id, f"✅ تم رفض الطلب #{order_id} وإشعار الزبون.")
 
 
 # ───────────────────────── نماذج جمع الطلبات ─────────────────────────
@@ -413,6 +587,10 @@ def ask_step(chat_id, ctx, idx):
 
 def on_step(message, ctx, idx):
     chat_id = message.chat.id
+    blocked = gate(message.from_user.id)
+    if blocked:
+        bot.send_message(chat_id, blocked)
+        return
     if message.text and message.text.startswith("/"):
         bot.send_message(chat_id, "تم إلغاء الطلب.", reply_markup=back_markup())
         return
@@ -460,7 +638,8 @@ def finish_flow(chat_id, ctx):
     bot.send_message(
         chat_id,
         f"✅ تم استلام طلبك رقم #{order_id}.\n"
-        "اضغط «💬 تواصل معي» لإكمال الطلب، ويمكنك متابعته من «🔎 فحص الطلبات».",
+        "اضغط «💬 تواصل معي» لإكمال الطلب، ويمكنك متابعته من «🔎 فحص الطلبات»."
+        + hours_notice(),
         reply_markup=back_markup([contact_btn()]),
     )
 
@@ -471,7 +650,7 @@ def got_check(message):
         bot.send_message(message.chat.id, "رقم الطلب غير صحيح.", reply_markup=back_markup())
         return
     oid = int(message.text.strip())
-    if message.from_user.id == ADMIN_ID:
+    if is_admin(message.from_user.id):
         order = q("SELECT * FROM orders WHERE id=?", (oid,), one=True)
     else:
         order = q("SELECT * FROM orders WHERE id=? AND user_id=?", (oid, message.from_user.id), one=True)
@@ -491,6 +670,7 @@ def got_check(message):
 # ───────────────────────── /start ─────────────────────────
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
+    uid = message.from_user.id
     ref = None
     parts = message.text.split()
     if len(parts) > 1 and parts[1].isdigit():
@@ -499,10 +679,16 @@ def cmd_start(message):
             ref = None
     upsert_user(message.from_user, ref)
 
-    if missing_channels(message.from_user.id):
+    blocked = gate(uid)
+    if blocked:
+        bot.send_message(message.chat.id, blocked)
+        return
+    if rate_limited(uid):
+        return
+    if missing_channels(uid):
         send_sub_required(message.chat.id)
         return
-    reward_referrer(message.from_user.id)
+    reward_referrer(uid)
     send_menu(message.chat.id)
 
 
@@ -520,6 +706,14 @@ def on_callback(call):
         return
     if data.startswith("adm:"):
         admin_panel_action(call, data.split(":")[1])
+        return
+
+    blocked = gate(uid)
+    if blocked:
+        bot.answer_callback_query(call.id, blocked, show_alert=True)
+        return
+    if rate_limited(uid):
+        bot.answer_callback_query(call.id, "⏳ تمهّل قليلاً")
         return
 
     if data == "check_sub":
@@ -624,7 +818,8 @@ def on_callback(call):
             f"💵 المبلغ: {price:,} دينار عراقي\n\n"
             f"{PAY_INFO}\n\n"
             "⏱ مدة التنفيذ من دقيقة إلى 15 دقيقة بعد الدفع.\n\n"
-            f"بعد التحويل اضغط «💬 تواصل معي» وأرسل صورة الإيصال مع رقم طلبك #{order_id}.",
+            f"بعد التحويل اضغط «💬 تواصل معي» وأرسل صورة الإيصال مع رقم طلبك #{order_id}."
+            + hours_notice(),
             back_markup([contact_btn()], "verify", "🔙 رجوع للمنصات"),
         )
 
@@ -701,24 +896,44 @@ def on_callback(call):
 
 
 # ───────────────────────── لوحة الأدمن ─────────────────────────
+def admin_text():
+    h = parse_hours()
+    hours = f"من {h[0]}:00 إلى {h[1]}:00" if h else "غير محددة"
+    return (
+        "🛠 لوحة الأدمن\n\n"
+        f"المتجر: {'🟢 مفتوح' if store_open() else '🔴 مغلق'}\n"
+        f"أوقات العمل: {hours}\n\n"
+        "الأوامر:\n"
+        "/ban <آيدي> • /unban <آيدي>\n"
+        "/hours <من> <إلى> • /hours off\n"
+        "/store open|close\n"
+        "/backup\n"
+        "/addbalance <آيدي> <مبلغ>\n"
+        "/addpoints <آيدي> <نقاط>"
+    )
+
+
 def admin_kb():
     kb = types.InlineKeyboardMarkup(row_width=1)
+    toggle = "🔴 إغلاق المتجر" if store_open() else "🟢 فتح المتجر"
     kb.add(
         types.InlineKeyboardButton("📊 إحصائيات", callback_data="adm:stats"),
         types.InlineKeyboardButton("📨 بث رسالة للجميع", callback_data="adm:broadcast"),
+        types.InlineKeyboardButton(toggle, callback_data="adm:store"),
+        types.InlineKeyboardButton("💾 نسخة احتياطية الآن", callback_data="adm:backup"),
     )
     return kb
 
 
 @bot.message_handler(commands=["admin"])
 def cmd_admin(message):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message.from_user.id):
         return
-    bot.send_message(message.chat.id, "🛠 لوحة الأدمن", reply_markup=admin_kb())
+    bot.send_message(message.chat.id, admin_text(), reply_markup=admin_kb())
 
 
 def admin_panel_action(call, action):
-    if call.from_user.id != ADMIN_ID:
+    if not is_admin(call.from_user.id):
         bot.answer_callback_query(call.id, "غير مصرح", show_alert=True)
         return
     bot.answer_callback_query(call.id)
@@ -726,9 +941,11 @@ def admin_panel_action(call, action):
         users = q("SELECT COUNT(*) c FROM users", one=True)["c"]
         total = q("SELECT COUNT(*) c FROM orders", one=True)["c"]
         pending = q("SELECT COUNT(*) c FROM orders WHERE status='pending'", one=True)["c"]
+        banned = q("SELECT COUNT(*) c FROM banned", one=True)["c"]
         text = (
             "📊 الإحصائيات\n\n"
             f"👥 المستخدمون: {users}\n"
+            f"🚫 المحظورون: {banned}\n"
             f"📦 كل الطلبات: {total}\n"
             f"⏳ قيد المراجعة: {pending}\n"
             f"✅ المكتملة: {done_count()}"
@@ -737,15 +954,31 @@ def admin_panel_action(call, action):
     elif action == "broadcast":
         msg = bot.send_message(call.message.chat.id, "أرسل نص الرسالة للبث، أو /cancel للإلغاء.")
         bot.register_next_step_handler(msg, do_broadcast)
+    elif action == "store":
+        set_setting("store_open", "0" if store_open() else "1")
+        try:
+            bot.edit_message_text(
+                admin_text(), call.message.chat.id, call.message.message_id, reply_markup=admin_kb()
+            )
+        except Exception:
+            pass
+    elif action == "backup":
+        try:
+            send_backup(call.message.chat.id)
+        except Exception as e:
+            bot.send_message(call.message.chat.id, f"تعذر إنشاء النسخة: {e}")
 
 
 def do_broadcast(message):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message.from_user.id):
         return
     if not message.text or message.text.startswith("/"):
         bot.send_message(message.chat.id, "تم الإلغاء.")
         return
-    ids = [r["user_id"] for r in q("SELECT user_id FROM users", many=True)]
+    ids = [
+        r["user_id"]
+        for r in q("SELECT user_id FROM users WHERE user_id NOT IN (SELECT user_id FROM banned)", many=True)
+    ]
     ok = 0
     for i in ids:
         try:
@@ -757,9 +990,69 @@ def do_broadcast(message):
     bot.send_message(message.chat.id, f"✅ تم الإرسال إلى {ok} من {len(ids)} مستخدم.")
 
 
+@bot.message_handler(commands=["ban", "unban"])
+def cmd_ban(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, "الاستخدام: /ban <آيدي>  أو  /unban <آيدي>")
+        return
+    uid = int(parts[1])
+    if is_admin(uid):
+        bot.send_message(message.chat.id, "لا يمكن حظر أدمن.")
+        return
+    if parts[0] == "/ban":
+        q("INSERT OR REPLACE INTO banned(user_id) VALUES(?)", (uid,), commit=True)
+        bot.send_message(message.chat.id, f"🚫 تم حظر {uid}.")
+    else:
+        q("DELETE FROM banned WHERE user_id=?", (uid,), commit=True)
+        bot.send_message(message.chat.id, f"✅ تم فك حظر {uid}.")
+
+
+@bot.message_handler(commands=["hours"])
+def cmd_hours(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) == 2 and parts[1].lower() == "off":
+        set_setting("hours", "")
+        bot.send_message(message.chat.id, "✅ تم إلغاء أوقات العمل.")
+        return
+    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        a, b = int(parts[1]), int(parts[2])
+        if 0 <= a <= 23 and 0 <= b <= 23:
+            set_setting("hours", f"{a}-{b}")
+            bot.send_message(message.chat.id, f"✅ أوقات العمل: من {a}:00 إلى {b}:00 بتوقيت العراق.")
+            return
+    bot.send_message(message.chat.id, "الاستخدام: /hours 10 23  أو  /hours off")
+
+
+@bot.message_handler(commands=["store"])
+def cmd_store(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split()
+    if len(parts) == 2 and parts[1].lower() in ("open", "close"):
+        set_setting("store_open", "1" if parts[1].lower() == "open" else "0")
+        bot.send_message(message.chat.id, "🟢 المتجر مفتوح." if store_open() else "🔴 المتجر مغلق.")
+    else:
+        bot.send_message(message.chat.id, "الاستخدام: /store open  أو  /store close")
+
+
+@bot.message_handler(commands=["backup"])
+def cmd_backup(message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        send_backup(message.chat.id)
+    except Exception as e:
+        bot.send_message(message.chat.id, f"تعذر إنشاء النسخة: {e}")
+
+
 @bot.message_handler(commands=["addbalance", "addpoints"])
 def cmd_add(message):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message.from_user.id):
         return
     parts = message.text.split()
     if len(parts) != 3:
@@ -786,4 +1079,5 @@ def cmd_add(message):
 # ───────────────────────── التشغيل ─────────────────────────
 if __name__ == "__main__":
     logging.info("Bot @%s started", BOT_USERNAME)
+    threading.Thread(target=backup_loop, daemon=True).start()
     bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
