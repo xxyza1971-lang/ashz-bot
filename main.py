@@ -116,6 +116,33 @@ SERVICES_ORDER = [
     "twitter", "whatsapp", "snapchat", "threads", "tg_reactions",
 ]
 
+# أزرار الخدمات داخل كل منصة في قسم «الخدمات» (عدّل الأسماء كما تريد)
+# - نص عادي: يفتح الطلب (رابط ثم كمية)
+# - ("اسم", [قائمة]): يفتح أزرار فرعية
+# - ("اسم", "poll"): تصويت استطلاع (رابط ثم رقم الخيار ثم كمية)
+SERVICE_ITEMS = {
+    "instagram": [
+        "متابعين", "إعجابات", "إعجابات بث مباشر", "مشاهدات ريلز", "مشاهدات قصة",
+        "تعليقات إيجابية", "تعليقات سلبية", "مشاركات", "حفظ", "ريبوست", "تصويت ستوري",
+    ],
+    "tiktok": ["متابعين", "إعجابات فيديو", "مشاهدات فيديو", "مشاركات فيديو", "حفظ فيديو"],
+    "youtube": ["مشتركين", "إعجابات فيديو", "مشاهدات"],
+    "twitter": ["متابعين", "مشاهدات تغريدات"],
+    "facebook": [
+        "متابعين صفحة/حساب", "أعضاء مجموعة", "لايكات فيديو", "مشاركات منشور",
+        ("تفاعلات منشور", ["👍 إعجاب", "❤️ حب", "🤗 اهتمام", "😮 واو", "😂 ضحك", "😭 حزن", "😡 غضب"]),
+    ],
+    "whatsapp": ["أعضاء قناة", ("تصويت استطلاع", "poll")],
+    "telegram": [
+        "مشتركين", "أعضاء كروب", "مشتركين بوت", "مشاهدات منشورات", "مشاهدات قصة",
+        "مشاركات منشور", "تعليقات", ("تصويت استفتاء", "poll"),
+    ],
+    "tg_premium": ["أعضاء مميزين", "مشتركين بوت مميزين", "تعزيز قناة/كروب", "مشاهدات ستوري مميزين"],
+    "tg_reactions": ["👍", "❤️", "😂", "😮", "😢", "🙏", "👏", "🔥", "🏆", "🎉"],
+    "snapchat": ["متابعين", "مشاهدات قصة", "مشاهدات سبوتلايت"],
+    "threads": ["متابعين", "إعجابات", "مشاركات"],
+}
+
 # أسعار التوثيق بالدينار العراقي (عدّلها من هنا). None = غير متوفر حالياً
 VERIFY = {
     "instagram": [("شهر", 25000), ("شهرين", 35000), ("ثلاثة أشهر", 50000)],
@@ -148,6 +175,15 @@ FLOWS = {
         ("shot", "📸 أرسل سكرين الحساب:", "photo"),
         ("msg", "✉️ اترك رسالة فيها تفاصيل مشكلتك:", "text"),
     ],
+    "service_poll": [
+        ("link", "🔗 أرسل رابط الاستطلاع أو المنشور:", "text"),
+        ("opt", "🔢 أرسل رقم الخيار الذي تريد التصويت له:", "text"),
+        ("qty", "🔢 أرسل عدد الأصوات المطلوبة:", "text"),
+    ],
+    "service_item": [
+        ("link", "🔗 أرسل الرابط أو اليوزر المطلوب:", "text"),
+        ("qty", "🔢 أرسل الكمية المطلوبة:", "text"),
+    ],
     "service": [
         ("req", "✍️ اكتب ما تريده بالتفصيل (الخدمة والكمية والرابط):", "text"),
     ],
@@ -160,6 +196,7 @@ LABELS = {
     "acc": "الحساب",
     "msg": "الرسالة",
     "req": "الطلب",
+    "opt": "رقم الخيار",
 }
 
 STATUS_AR = {
@@ -752,7 +789,52 @@ def on_callback(call):
     elif data.startswith("svc:"):
         key = data.split(":")[1]
         if key in NAMES:
-            start_flow(chat_id, call.from_user, "service", f"خدمة - {NAMES[key]}")
+            kb = types.InlineKeyboardMarkup(row_width=2)
+            kb.add(
+                *[
+                    types.InlineKeyboardButton(
+                        e if isinstance(e, str) else e[0], callback_data=f"si:{key}:{i}"
+                    )
+                    for i, e in enumerate(SERVICE_ITEMS.get(key, []))
+                ]
+            )
+            kb.add(types.InlineKeyboardButton("✍️ طلب آخر", callback_data=f"si:{key}:x"))
+            kb.add(types.InlineKeyboardButton("🔙 رجوع للخدمات", callback_data="services"))
+            kb.add(types.InlineKeyboardButton(BACK_TEXT, callback_data="menu"))
+            edit(call, f"{NAMES[key]}\n\nاختر الخدمة التي تريدها:", kb)
+
+    elif data.startswith("si:"):
+        _, key, idx = data.split(":")
+        if key in NAMES:
+            items = SERVICE_ITEMS.get(key, [])
+            if idx == "x":
+                start_flow(chat_id, call.from_user, "service", f"خدمة - {NAMES[key]}")
+            elif idx.isdigit() and int(idx) < len(items):
+                entry = items[int(idx)]
+                if isinstance(entry, str):
+                    start_flow(chat_id, call.from_user, "service_item", f"خدمة - {NAMES[key]} - {entry}")
+                elif entry[1] == "poll":
+                    start_flow(chat_id, call.from_user, "service_poll", f"خدمة - {NAMES[key]} - {entry[0]}")
+                else:
+                    kb = types.InlineKeyboardMarkup(row_width=2)
+                    kb.add(
+                        *[
+                            types.InlineKeyboardButton(t, callback_data=f"ss:{key}:{idx}:{j}")
+                            for j, t in enumerate(entry[1])
+                        ]
+                    )
+                    kb.add(types.InlineKeyboardButton("🔙 رجوع", callback_data=f"svc:{key}"))
+                    kb.add(types.InlineKeyboardButton(BACK_TEXT, callback_data="menu"))
+                    edit(call, f"{NAMES[key]} - {entry[0]}\n\nاختر النوع:", kb)
+
+    elif data.startswith("ss:"):
+        _, key, idx, sub = data.split(":")
+        items = SERVICE_ITEMS.get(key, [])
+        if key in NAMES and idx.isdigit() and int(idx) < len(items):
+            entry = items[int(idx)]
+            if isinstance(entry, tuple) and isinstance(entry[1], list) and sub.isdigit() and int(sub) < len(entry[1]):
+                title = f"خدمة - {NAMES[key]} - {entry[0]} - {entry[1][int(sub)]}"
+                start_flow(chat_id, call.from_user, "service_item", title)
 
     # ───── تمويل قناتك ─────
     elif data == "fund":
