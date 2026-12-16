@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ᴀꜱʜᴢ ┆أَشز - Telegram Bot (الدفعة الأولى: الأمان والأساس)
+ᴀꜱʜᴢ ┆أَشز - Telegram Bot (الدفعة الأولى: الأمان والأساس + تنزيل الفيديوهات)
 المكتبة: pyTelegramBotAPI  |  قاعدة البيانات: SQLite
 
 متغيرات البيئة (Railway -> Variables):
@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 
 import telebot
 from telebot import types
+import downloader
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -66,7 +67,7 @@ RATE_WINDOW = 10    # خلال كم ثانية
 if not TOKEN:
     raise SystemExit("ضع BOT_TOKEN في متغيرات البيئة")
 
-bot = telebot.TeleBot(TOKEN, parse_mode=None)
+bot = telebot.TeleBot(TOKEN, parse_mode=None, threaded=True, num_threads=8)
 BOT_USERNAME = bot.get_me().username
 
 # ───────────────────────── النصوص ─────────────────────────
@@ -442,6 +443,7 @@ def contact_btn():
 
 def main_menu():
     kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(types.InlineKeyboardButton("📥 تنزيل فيديو", callback_data="dl"))
     kb.add(
         types.InlineKeyboardButton("🛒 الخدمات", callback_data="services"),
         types.InlineKeyboardButton("📢 تمويل قناتك", callback_data="fund"),
@@ -727,6 +729,20 @@ def cmd_start(message):
         return
     reward_referrer(uid)
     send_menu(message.chat.id)
+
+
+# ───────────────────────── تنزيل الفيديوهات ─────────────────────────
+# يجب أن يبقى هذا السطر قبل معالج الأزرار العام أدناه
+downloader.setup(
+    bot,
+    db_path=DB_PATH,
+    admin_id=ADMIN_ID,
+    is_admin=is_admin,
+    gate=gate,
+    missing_channels=missing_channels,
+    send_sub_required=send_sub_required,
+    back_markup=back_markup,
+)
 
 
 # ───────────────────────── معالج الأزرار ─────────────────────────
@@ -1032,6 +1048,7 @@ def admin_panel_action(call, action):
             f"⏳ قيد المراجعة: {pending}\n"
             f"✅ المكتملة: {done_count()}"
         )
+        text += "\n\n" + downloader.stats_text()
         bot.send_message(call.message.chat.id, text)
     elif action == "broadcast":
         msg = bot.send_message(call.message.chat.id, "أرسل نص الرسالة للبث، أو /cancel للإلغاء.")
@@ -1162,4 +1179,5 @@ def cmd_add(message):
 if __name__ == "__main__":
     logging.info("Bot @%s started", BOT_USERNAME)
     threading.Thread(target=backup_loop, daemon=True).start()
+    downloader.start_background()
     bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
