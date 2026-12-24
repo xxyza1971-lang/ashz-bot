@@ -441,9 +441,13 @@ def contact_btn():
     return types.InlineKeyboardButton("💬 تواصل معي", url=contact_url())
 
 
+
 def main_menu():
     kb = types.InlineKeyboardMarkup(row_width=2)
-    kb.add(types.InlineKeyboardButton("📥 تنزيل فيديو", callback_data="dl"))
+    kb.add(
+        types.InlineKeyboardButton("📥 تنزيل فيديو", callback_data="dl"),
+        types.InlineKeyboardButton("🎵 فيديو إلى صوت", callback_data="v2a"),
+    )
     kb.add(
         types.InlineKeyboardButton("🛒 الخدمات", callback_data="services"),
         types.InlineKeyboardButton("📢 تمويل قناتك", callback_data="fund"),
@@ -460,7 +464,10 @@ def main_menu():
         types.InlineKeyboardButton("🔎 فحص الطلبات", callback_data="checkorder"),
         types.InlineKeyboardButton("📣 الإعلانات", callback_data="ads"),
     )
-    kb.add(types.InlineKeyboardButton("🔐 استرداد الحسابات", callback_data="recover"))
+    kb.add(
+        types.InlineKeyboardButton("🔐 استرداد الحسابات", callback_data="recover"),
+        types.InlineKeyboardButton("📡 الراصد", callback_data="rd"),
+    )
     return kb
 
 
@@ -497,6 +504,7 @@ def edit(call, text, markup=None):
 
 
 def send_menu(chat_id):
+    extras.send_intro(chat_id)
     bot.send_message(chat_id, welcome_text(), reply_markup=main_menu())
 
 
@@ -746,6 +754,19 @@ downloader.setup(
 
 
 # ───────────────────────── معالج الأزرار ─────────────────────────
+extras.setup(
+    bot,
+    q=q,
+    is_admin=is_admin,
+    gate=gate,
+    missing_channels=missing_channels,
+    send_sub_required=send_sub_required,
+    back_markup=back_markup,
+    status_ar=STATUS_AR,
+    tz=IRAQ_TZ,
+    get_setting=get_setting,
+    set_setting=set_setting,
+)
 @bot.callback_query_handler(func=lambda c: True)
 def on_callback(call):
     data = call.data
