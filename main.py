@@ -34,6 +34,7 @@ import telebot
 from telebot import types
 import downloader
 import extras
+import unlock_watch
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # ───────────────────────── الإعدادات ─────────────────────────
@@ -441,7 +442,6 @@ def contact_btn():
     return types.InlineKeyboardButton("💬 تواصل معي", url=contact_url())
 
 
-
 def main_menu():
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -468,6 +468,7 @@ def main_menu():
         types.InlineKeyboardButton("🔐 استرداد الحسابات", callback_data="recover"),
         types.InlineKeyboardButton("📡 الراصد", callback_data="rd"),
     )
+    kb.add(types.InlineKeyboardButton("🔎 مراقب الفك", callback_data="uw:main"))
     return kb
 
 
@@ -767,6 +768,19 @@ extras.setup(
     get_setting=get_setting,
     set_setting=set_setting,
 )
+
+# مراقب الفك: يجب أن يبقى قبل معالج الأزرار العام
+unlock_watch.setup(
+    bot,
+    q=q,
+    gate=gate,
+    is_admin=is_admin,
+    back_markup=back_markup,
+    get_setting=get_setting,
+    set_setting=set_setting,
+)
+
+
 @bot.callback_query_handler(func=lambda c: True)
 def on_callback(call):
     data = call.data
