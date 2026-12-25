@@ -4,7 +4,6 @@
 يُربط من main.py عبر audio_tools.setup(...) قبل معالجات الأزرار الأخرى.
 """
 import os
-import time
 import shutil
 import logging
 import tempfile
@@ -71,12 +70,18 @@ def _btn(text, cb):
 def _send(chat_id, text, kb=None):
     """يرسل الـ GIF ملتصقاً بالنص إن وُجد، وإلا نصاً فقط."""
     if VIDEO_TO_AUDIO_GIF:
-        return _bot.send_animation(chat_id, VIDEO_TO_AUDIO_GIF, caption=text,
-                                   reply_markup=kb, parse_mode="HTML")
-    if os.path.exists(_LOCAL_GIF):
-        with open(_LOCAL_GIF, "rb") as f:
-            return _bot.send_animation(chat_id, f, caption=text,
+        try:
+            return _bot.send_animation(chat_id, VIDEO_TO_AUDIO_GIF, caption=text,
                                        reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            log.warning("تعذر إرسال VIDEO_TO_AUDIO_GIF، سيتم الإرسال كنص.")
+    if os.path.exists(_LOCAL_GIF):
+        try:
+            with open(_LOCAL_GIF, "rb") as f:
+                return _bot.send_animation(chat_id, f, caption=text,
+                                           reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            log.warning("تعذر إرسال hands.gif، سيتم الإرسال كنص.")
     return _bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -90,75 +95,100 @@ def _back_kb():
 
 # ───────────── الخطوات ─────────────
 def _start(chat_id, uid):
-    _state[uid] = {"step": "video", "video": None, "name": DEFAULT_NAME,
-                   "artist": DEFAULT_NAME, "cover": None}
+    with _lock:
+        _state[uid] = {"step": "video", "video": None, "name": DEFAULT_NAME,
+                       "artist": DEFAULT_NAME, "cover": None}
     _send(chat_id, HELP_TEXT, _back_kb())
 
 
 def _ask(chat_id, uid, step):
-    _state[uid]["step"] = step
+    with _lock:
+        if uid not in _state:
+            return
+        _state[uid]["step"] = step
     text = {"name": NAME_TEXT, "artist": ARTIST_TEXT, "cover": COVER_TEXT}[step]
     _send(chat_id, text, _skip_kb(step))
 
 
 def _on_video(m):
     uid, chat_id = m.from_user.id, m.chat.id
-    st = _state.get(uid)
-    if not st or st["step"] != "video":
-        return
+    with _lock:
+        st = _state.get(uid)
+        if not st or st["step"] != "video":
+            return
     vid = m.video or m.document
     if not vid:
         return _send(chat_id, VIDEO_PROMPT, _back_kb())
     if getattr(vid, "file_size", 0) and vid.file_size > MAX_DOWNLOAD:
         return _send(chat_id, "❌ حجم الفيديو يتجاوز 20MB، وهو الحد الذي تسمح به تيليجرام للتنزيل. أرسل فيديو أصغر.", _back_kb())
     duration = getattr(vid, "duration", 0) or 0
-    st["video"] = {"file_id": vid.file_id, "duration": int(duration)}
+    with _lock:
+        st = _state.get(uid)
+        if not st or st["step"] != "video":
+            return
+        st["video"] = {"file_id": vid.file_id, "duration": int(duration)}
     _ask(chat_id, uid, "name")
 
 
 def _on_text(m):
     uid, chat_id = m.from_user.id, m.chat.id
-    st = _state.get(uid)
-    if not st:
-        return
-    if st["step"] == "video":
+    with _lock:
+        st = _state.get(uid)
+        if not st:
+            return
+        step = st["step"]
+    if step == "video":
         return _send(chat_id, VIDEO_PROMPT, _back_kb())
-    if st["step"] == "name" and m.text:
-        st["name"] = m.text.strip()[:64] or DEFAULT_NAME
+    if step == "name" and m.text:
+        with _lock:
+            st = _state.get(uid)
+            if not st or st["step"] != "name":
+                return
+            st["name"] = m.text.strip()[:64] or DEFAULT_NAME
         return _ask(chat_id, uid, "artist")
-    if st["step"] == "artist" and m.text:
-        st["artist"] = m.text.strip()[:64] or DEFAULT_NAME
+    if step == "artist" and m.text:
+        with _lock:
+            st = _state.get(uid)
+            if not st or st["step"] != "artist":
+                return
+            st["artist"] = m.text.strip()[:64] or DEFAULT_NAME
         return _ask(chat_id, uid, "cover")
-    if st["step"] == "cover":
+    if step == "cover":
         return _send(chat_id, COVER_TEXT, _skip_kb("cover"))
 
 
 def _on_photo(m):
     uid, chat_id = m.from_user.id, m.chat.id
-    st = _state.get(uid)
-    if not st or st["step"] != "cover" or not m.photo:
-        return
-    st["cover"] = m.photo[-1].file_id
+    with _lock:
+        st = _state.get(uid)
+        if not st or st["step"] != "cover" or not m.photo:
+            return
+        st["cover"] = m.photo[-1].file_id
     _finish(chat_id, uid)
 
 
 def _skip(chat_id, uid, step):
-    st = _state.get(uid)
-    if not st:
-        return
+    with _lock:
+        st = _state.get(uid)
+        if not st or st["step"] != step:
+            return
+        if step == "name":
+            st["name"] = DEFAULT_NAME
+        elif step == "artist":
+            st["artist"] = DEFAULT_NAME
+        elif step == "cover":
+            st["cover"] = None
     if step == "name":
-        st["name"] = DEFAULT_NAME
         _ask(chat_id, uid, "artist")
     elif step == "artist":
-        st["artist"] = DEFAULT_NAME
         _ask(chat_id, uid, "cover")
     elif step == "cover":
-        st["cover"] = None
         _finish(chat_id, uid)
 
 
 def _finish(chat_id, uid):
-    st = _state.pop(uid, None)
+    with _lock:
+        st = _state.pop(uid, None)
     if not st or not st.get("video"):
         return
     _send(chat_id, WAIT_TEXT)
@@ -185,7 +215,7 @@ def convert_to_mp3(src, dst):
     for br in BITRATES:
         try:
             _run(["ffmpeg", "-y", "-i", src, "-vn", "-acodec", "libmp3lame", "-b:a", br, dst])
-            if os.path.getsize(dst) <= MAX_DOWNLOAD:
+            if os.path.exists(dst) and os.path.getsize(dst) <= MAX_DOWNLOAD:
                 return
         except Exception as e:
             last_err = e
@@ -197,9 +227,9 @@ def convert_to_mp3(src, dst):
 def make_cover(src, dst):
     """يحول الصورة إلى JPEG بحد 320x320 وحجم 200KB كحد أقصى."""
     for q in (5, 10, 15, 20):
-        _run(["ffmpeg", "-y", "-i", src, "-vf",
+        _run(["ffmpeg", "-y", "-i", src, "-frames:v", "1", "-vf",
               "scale=320:320:force_original_aspect_ratio=decrease", "-q:v", str(q), dst])
-        if os.path.getsize(dst) <= MAX_COVER_BYTES:
+        if os.path.exists(dst) and os.path.getsize(dst) <= MAX_COVER_BYTES:
             return dst
     return dst
 
@@ -229,7 +259,8 @@ def _convert_and_send(chat_id, st):
     except Exception as e:
         log.exception("فشل تحويل الفيديو")
         msg = "❌ حدث خطأ أثناء التحويل."
-        if "Non-zero" in str(e) or "Stream map" in str(e) or "does not contain" in str(e):
+        err_s = str(e)
+        if "Non-zero" in err_s or "Stream map" in err_s or "does not contain" in err_s:
             msg = "❌ هذا الفيديو لا يحتوي على مسار صوتي."
         try:
             _bot.send_message(chat_id, msg)
@@ -268,8 +299,11 @@ def setup(bot, *, q, gate, back_markup, missing_channels, send_sub_required):
         bot.answer_callback_query(c.id)
         uid, chat_id = c.from_user.id, c.message.chat.id
         action = c.data.split(":", 2)
+        if len(action) < 2:
+            return
         if action[1] == "back":
-            _state.pop(uid, None)
+            with _lock:
+                _state.pop(uid, None)
             bot.send_message(chat_id, "🔙 تم الرجوع.", reply_markup=_back())
             return
         if action[1] == "skip" and len(action) == 3:
