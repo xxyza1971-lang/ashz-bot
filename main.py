@@ -35,7 +35,7 @@ from telebot import types
 import downloader
 import extras
 import unlock_watch
-unlock_watch.setup()
+# unlock_watch.setup()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # ───────────────────────── الإعدادات ─────────────────────────
@@ -71,7 +71,7 @@ if not TOKEN:
 
 bot = telebot.TeleBot(TOKEN, parse_mode=None, threaded=True, num_threads=8)
 BOT_USERNAME = bot.get_me().username
-
+unlock_watch.setup(bot)
 # ───────────────────────── النصوص ─────────────────────────
 WELCOME = (
     "مرحبًا بك في ᴀꜱʜᴢ ┆أَشز ⚡\n"
