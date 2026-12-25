@@ -140,7 +140,7 @@ def _remove(uid, usernames):
 # ───────────────────────── الرسائل ─────────────────────────
 import os as _os
 ASSET_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "assets")
-ASSETS = {"unban": "unban.gif", "wait": "wait.gif"}
+ASSETS = {"unban": "unban.gif", "wait": "wait.gif", "eye": "eye.gif", "hands": "hands.gif"}
 
 
 def _send_anim(chat_id, text, kb, key):
@@ -252,10 +252,12 @@ def _watch_loop():
 # ───────────────────────── الواجهة ─────────────────────────
 def _send(chat_id, uid, text, kb=None, gif=True):
     """يرسل الصورة المتحركة مع النص كـ Caption، وإن لم تُحفظ صورة يرسل النص فقط."""
-    gif_id = _get_setting("unlock_gif", "") if gif else ""
+    if not gif:
+        return _bot.send_message(chat_id, text, reply_markup=kb)
+    gif_id = _get_setting("unlock_gif", "")
     if gif_id:
         return _bot.send_animation(chat_id, gif_id, caption=text, reply_markup=kb)
-    return _bot.send_message(chat_id, text, reply_markup=kb)
+    return _send_anim(chat_id, text, kb, "eye")
 
 
 def _lang(uid):
@@ -283,8 +285,14 @@ def _main_kb():
     ])
 
 
+MAIN_TITLE = "راصد الحسابات"
+
+
 def show_main(chat_id, uid):
-    _send(chat_id, uid, "مراقب الفك", _main_kb())
+    """يرسل الصور الثلاث المتحركة بعنوان الزر، ثم القائمة."""
+    for key in ("hands", "unban", "wait"):
+        _send_anim(chat_id, MAIN_TITLE, None, key)
+    _send(chat_id, uid, "⬇️", _main_kb(), gif=False)
 
 
 def _back_row():
