@@ -18,7 +18,7 @@ from telebot import types
 
 log = logging.getLogger("unlock_watch")
 
-CHECK_EVERY = 300        # ثانية بين كل دورة فحص
+CHECK_EVERY = 60         # فحص كل دقيقة تقريباً (كل حساب يُفحص مرة كل دورة)        # ثانية بين كل دورة فحص
 PER_CHECK_SLEEP = 2      # ثانية بين كل حساب لتقليل الحجب
 MAX_ADD = 500
 MAX_FILTER = 50000
@@ -179,11 +179,13 @@ def fmt_clock(epoch):
     return d.strftime("%I:%M:%S") + (" صباحاً" if d.hour < 12 else " مساءً")
 
 
-def unban_text(username, tat_s, when, by):
-    return (f"يمكنك استخدام @{username} مرة أخرى\n"
+def unban_text(username, tat_s, when, by, ban_type=None):
+    return (f"✅ تم تنشيط الحساب\n"
+            f"يمكنك استخدام @{username} مرة أخرى\n"
             f"TAT: {fmt_tat(tat_s)}\n"
             f"الوقت: {fmt_date(when)}\n"
             f"الساعه: {fmt_clock(when)}\n"
+            f"نوع الباند: {ban_type or 'غير محدد'}\n"
             f"بواسطة: {by}")
 
 
@@ -212,7 +214,7 @@ def _process_row(r):
             tat = now - (r["banned_at"] or now)
             _q("UPDATE ig_watch SET status='active', since=?, banned_at=NULL WHERE user_id=? AND username=?",
                (now, uid, u), commit=True)
-            txt = unban_text(u, tat, now, r["added_by"] or "-")
+            txt = unban_text(u, tat, now, r["added_by"] or "-", r["ban_type"])
             try:
                 _send_anim(uid, txt, None, "unban")
             except Exception:
@@ -290,9 +292,9 @@ MAIN_TITLE = "راصد الحسابات"
 
 def show_main(chat_id, uid):
     """يرسل الصور الثلاث المتحركة بعنوان الزر، ثم القائمة."""
-    for key in ("hands", "unban", "wait"):
-        _send_anim(chat_id, MAIN_TITLE, None, key)
-    _send(chat_id, uid, "⬇️", _main_kb(), gif=False)
+    _send_anim(chat_id, MAIN_TITLE, None, "hands")
+    _send_anim(chat_id, MAIN_TITLE, None, "unban")
+    _send_anim(chat_id, MAIN_TITLE, _main_kb(), "wait")
 
 
 def _back_row():
