@@ -7,6 +7,7 @@
 الفحص هنا يقرأ صفحة الملف الشخصي العامة، وهو تقدير قد يخطئ، وقد يحجب إنستغرام
 الطلبات من سيرفرات Railway. النتائج تُعرض في الاختبار الفعلي فقط.
 """
+import os
 import re
 import time
 import logging
@@ -56,11 +57,18 @@ def parse_users(text):
 # ───────────────────────── الفحص ─────────────────────────
 def check_status(username):
     """يرجع: active | missing | unknown  (banned يُستنتج من الانتقال بين الحالات)."""
-    try:
-        r = requests.get(f"https://www.instagram.com/{username}/",
-                         headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
-                         timeout=15, allow_redirects=True)
-    except Exception:
+    proxy = os.environ.get("IG_PROXY", "").strip()
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    r = None
+    for attempt in range(3):          # إعادة المحاولة عند الخطأ دون إيقاف الحلقة
+        try:
+            r = requests.get(f"https://www.instagram.com/{username}/",
+                             headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
+                             timeout=15, allow_redirects=True, proxies=proxies)
+            break
+        except Exception:
+            time.sleep(3 * (attempt + 1))
+    if r is None:
         return "unknown"
     body = r.text or ""
     if r.status_code == 404 or "isn't available" in body or "Sorry, this page" in body:
@@ -203,9 +211,9 @@ def _ig_url(username):
 
 
 # ───────────────────────── المراقبة الدورية ─────────────────────────
-def _process_row(r):
+def _apply(r, new):
+    """يطبّق نتيجة الفحص على سجل واحد ويرسل الإشعار المناسب."""
     uid, u, old = r["user_id"], r["username"], r["status"]
-    new = _check_username(u)
     if new == "unknown":
         return
     now = int(time.time())
@@ -237,16 +245,35 @@ def _process_row(r):
             pass
 
 
+def _process_row(r):
+    """فحص سجل واحد (يُستخدم عند الحاجة لفحص فردي)."""
+    _apply(r, _check_username(r["username"]))
+
+
+def _run_cycle():
+    """فحص كل يوزر فريد مرة واحدة، ثم تطبيق النتيجة على كل المراقبين له."""
+    rows = _q("SELECT * FROM ig_watch", many=True)
+    by_name = {}
+    for r in rows:
+        by_name.setdefault(r["username"], []).append(r)
+    for name, watchers in by_name.items():
+        try:
+            new = _check_username(name)
+            for r in watchers:
+                try:
+                    _apply(r, new)
+                except Exception:
+                    log.exception("فشل تطبيق نتيجة %s", name)
+        except Exception:
+            log.exception("فشل فحص %s", name)
+        time.sleep(PER_CHECK_SLEEP)
+
+
 def _watch_loop():
     while True:
         time.sleep(CHECK_EVERY)
         try:
-            for r in _q("SELECT * FROM ig_watch", many=True):
-                try:
-                    _process_row(r)
-                except Exception:
-                    log.exception("فشل فحص %s", r["username"])
-                time.sleep(PER_CHECK_SLEEP)
+            _run_cycle()
         except Exception:
             log.exception("حلقة المراقبة فشلت")
 
@@ -291,9 +318,7 @@ MAIN_TITLE = "راصد الحسابات"
 
 
 def show_main(chat_id, uid):
-    """يرسل الصور الثلاث المتحركة بعنوان الزر، ثم القائمة."""
-    _send_anim(chat_id, MAIN_TITLE, None, "hands")
-    _send_anim(chat_id, MAIN_TITLE, None, "unban")
+    """صورة واحدة (wait.gif) مع العنوان والأزرار ملتصقة بها في رسالة واحدة."""
     _send_anim(chat_id, MAIN_TITLE, _main_kb(), "wait")
 
 
@@ -430,7 +455,11 @@ def _show_mine(chat_id, uid):
     if not rows:
         return _send(chat_id, uid, "لا توجد حسابات مراقبة حالياً.", _main_kb())
     lines = "\n".join(f"• @{r['username']} — {LABEL.get(r['status'], r['status'])}" for r in rows)
-    _send(chat_id, uid, f"حساباتي ({len(rows)}):\n{lines}", _main_kb())
+    active = sum(1 for r in rows if r["status"] == "active")
+    banned = sum(1 for r in rows if r["status"] == "banned")
+    other = len(rows) - active - banned
+    stats = f"المرصود: {len(rows)} | النشط: {active} | المعطل: {banned} | غير ذلك: {other}"
+    _send(chat_id, uid, f"حساباتي ({len(rows)}):\n{stats}\n\n{lines}", _main_kb())
 
 
 def _show_bands(chat_id, uid):
