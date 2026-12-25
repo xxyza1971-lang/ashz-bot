@@ -35,7 +35,6 @@ from telebot import types
 import downloader
 import extras
 import unlock_watch
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # ───────────────────────── الإعدادات ─────────────────────────
@@ -469,7 +468,7 @@ def main_menu():
         types.InlineKeyboardButton("🔐 استرداد الحسابات", callback_data="recover"),
         types.InlineKeyboardButton("📡 الراصد", callback_data="rd"),
     )
-    kb.add(types.InlineKeyboardButton("🔎 مراقب الفك", callback_data="uw:main"))
+    kb.add(types.InlineKeyboardButton("راصد الحسابات", callback_data="uw:main"))
     return kb
 
 
