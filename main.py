@@ -34,7 +34,8 @@ import telebot
 from telebot import types
 import downloader
 import extras
-unlock_watch.setup(...)
+import unlock_watch
+unlock_watch.setup()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # ───────────────────────── الإعدادات ─────────────────────────
