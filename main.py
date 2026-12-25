@@ -35,6 +35,7 @@ from telebot import types
 import downloader
 import extras
 import unlock_watch
+import audio_tools
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # ───────────────────────── الإعدادات ─────────────────────────
@@ -446,7 +447,7 @@ def main_menu():
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
         types.InlineKeyboardButton("📥 تنزيل فيديو", callback_data="dl"),
-        types.InlineKeyboardButton("🎵 فيديو إلى صوت", callback_data="v2a"),
+        types.InlineKeyboardButton("🎵 تحويل الفيديو إلى أغاني", callback_data="v2a"),
     )
     kb.add(
         types.InlineKeyboardButton("🛒 الخدمات", callback_data="services"),
@@ -739,6 +740,17 @@ def cmd_start(message):
     reward_referrer(uid)
     send_menu(message.chat.id)
 
+
+# ───────────────────────── تحويل الفيديو إلى أغاني ─────────────────────────
+# يجب أن يبقى قبل معالج التنزيل والمعالج العام
+audio_tools.setup(
+    bot,
+    q=q,
+    gate=gate,
+    back_markup=back_markup,
+    missing_channels=missing_channels,
+    send_sub_required=send_sub_required,
+)
 
 # ───────────────────────── تنزيل الفيديوهات ─────────────────────────
 # يجب أن يبقى هذا السطر قبل معالج الأزرار العام أدناه
@@ -1213,6 +1225,11 @@ def cmd_add(message):
 # ───────────────────────── التشغيل ─────────────────────────
 if __name__ == "__main__":
     logging.info("Bot @%s started", BOT_USERNAME)
+    try:
+        bot.set_my_commands([types.BotCommand("start", "رسالة البدء")])
+        bot.set_chat_menu_button(menu_button=types.MenuButtonCommands())
+    except Exception as e:
+        logging.warning("تعذر تفعيل زر القائمة: %s", e)
     threading.Thread(target=backup_loop, daemon=True).start()
     downloader.start_background()
     bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
