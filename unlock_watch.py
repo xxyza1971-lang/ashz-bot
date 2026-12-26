@@ -1,133 +1,302 @@
 # -*- coding: utf-8 -*-
 """
-راصد الحسابات / مراقب الفك (unlock_watch.py)
-متوافق مباشرة مع main.py:
-    unlock_watch.setup(
-        bot, q=q, gate=gate, is_admin=is_admin,
-        back_markup=back_markup, get_setting=get_setting, set_setting=set_setting
-    )
+راصد الحسابات (مراقب الفك) - حسابات إنستغرام فقط.
+يُربط من main.py عبر unlock_watch.setup(...)
+
+ملاحظة صريحة: لا توجد واجهة رسمية من إنستغرام لمعرفة حالة الحساب (نشط/محظور).
+الفحص هنا يقرأ صفحة الملف الشخصي العامة، وهو تقدير قد يخطئ، وقد يحجب إنستغرام
+الطلبات من سيرفرات Railway. النتائج تُعرض في الاختبار الفعلي فقط.
 """
-import io
-import json
-import logging
 import os
 import re
-import threading
 import time
-import urllib.error
-import urllib.request
-from datetime import datetime, timedelta, timezone
+import logging
+import threading
+from datetime import datetime, timezone
 
+import requests
 from telebot import types
 
 log = logging.getLogger("unlock_watch")
 
-IRAQ_TZ = timezone(timedelta(hours=3))
-CHECK_INTERVAL = int(os.getenv("UW_CHECK_INTERVAL", "30"))   # ثوانٍ بين الدورات
-MAX_FILTER_USERS = 50000
-DEFAULT_BY = os.getenv("UW_DEFAULT_BY", "")
-DEFAULT_GIF = os.getenv("UW_DEFAULT_GIF", "")
+CHECK_EVERY = 60         # فحص كل دقيقة تقريباً (كل حساب يُفحص مرة كل دورة)        # ثانية بين كل دورة فحص
+PER_CHECK_SLEEP = 2      # ثانية بين كل حساب لتقليل الحجب
+MAX_ADD = 500
+MAX_FILTER = 50000
+UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+      "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
 
-_USER_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+IG_RE = re.compile(r"^(?!\.)(?!.*\.\.)(?!.*\.$)[A-Za-z0-9._]{1,30}$")
+URL_RE = re.compile(r"instagram\.com/([A-Za-z0-9._]{1,30})", re.I)
 
-_bot = None
-_q = None
-_gate = None
-_is_admin = None
-_back_markup = None
-_get_setting = None
-_set_setting = None
-
-_state = {}          # uid -> dict(mode, username, ...)
-_state_lock = threading.Lock()
-_worker_started = False
+_bot = _q = _gate = _is_admin = _back = _get_setting = _set_setting = None
+_owner = "admin"
+_tz = None
+_check = None            # يمكن استبداله في الاختبار
+_who = {}                # uid -> يوزر تيليجرام الزبون (لحقل By)
 
 
-# ───────────────────────── قاعدة البيانات ─────────────────────────
+# ───────────────────────── الإدخال ─────────────────────────
+def parse_users(text):
+    """يستخرج يوزرات إنستغرام صالحة من نص: يزيل @، ويستخرج من الروابط، ويتجاهل الفارغ."""
+    out, seen = [], set()
+    for raw in re.split(r"[\s,;]+", text or ""):
+        raw = raw.strip()
+        if not raw:
+            continue
+        m = URL_RE.search(raw)
+        cand = m.group(1) if m else raw.lstrip("@").strip("/")
+        if IG_RE.match(cand):
+            u = cand.lower()
+            if u not in seen:
+                seen.add(u)
+                out.append(u)
+    return out
+
+
+# ───────────────────────── الفحص ─────────────────────────
+def check_status(username):
+    """يرجع: active | missing | unknown  (banned يُستنتج من الانتقال بين الحالات)."""
+    proxy = os.environ.get("IG_PROXY", "").strip()
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    r = None
+    for attempt in range(3):          # إعادة المحاولة عند الخطأ دون إيقاف الحلقة
+        try:
+            r = requests.get(f"https://www.instagram.com/{username}/",
+                             headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
+                             timeout=15, allow_redirects=True, proxies=proxies)
+            break
+        except Exception:
+            time.sleep(3 * (attempt + 1))
+    if r is None:
+        return "unknown"
+    body = r.text or ""
+    if r.status_code == 404 or "isn't available" in body or "Sorry, this page" in body:
+        return "missing"
+    if r.status_code == 200 and ('"username"' in body or "og:title" in body):
+        return "active"
+    return "unknown"
+
+
+def _check_username(u):
+    return (_check or check_status)(u)
+
+
+# ───────────────────────── الوقت والتنسيق ─────────────────────────
+def fmt_tat(seconds):
+    s = int(seconds)
+    return f"{s // 3600}h {(s % 3600) // 60}m {s % 60}s"
+
+
+def fmt_ts(epoch):
+    return datetime.fromtimestamp(epoch, _tz or timezone.utc).strftime("%m/%d/%Y %I:%M:%S %p")
+
+
+def fmt_day_ts(epoch):
+    return datetime.fromtimestamp(epoch, _tz or timezone.utc).strftime("%Y/%m/%d - %I:%M:%S %p")
+
+
+LABEL = {"active": "نشط (بانتظار الباند)", "banned": "بانتظار فك الباند",
+         "missing": "غير موجود", "unknown": "بانتظار التحقق"}
+
+
+# ───────────────────────── التخزين ─────────────────────────
 def _init_db():
-    _q(
-        """CREATE TABLE IF NOT EXISTS uw_watches(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            username TEXT NOT NULL,
-            watch_type TEXT NOT NULL DEFAULT 'unlock',
-            ban_type TEXT DEFAULT '',
-            last_status TEXT DEFAULT '',
-            added_at REAL NOT NULL,
-            notified INTEGER DEFAULT 0,
-            UNIQUE(user_id, username, watch_type)
-        )""",
-        commit=True,
-    )
-    _q(
-        """CREATE TABLE IF NOT EXISTS uw_prefs(
-            user_id INTEGER PRIMARY KEY,
-            lang TEXT DEFAULT 'ar',
-            by_name TEXT DEFAULT '',
-            msg_enabled INTEGER DEFAULT 1,
-            custom_msg TEXT DEFAULT '',
-            webhook TEXT DEFAULT '',
-            gif_enabled INTEGER DEFAULT 1,
-            gif_id TEXT DEFAULT ''
-        )""",
-        commit=True,
-    )
+    _q("""CREATE TABLE IF NOT EXISTS ig_watch(
+            user_id INTEGER, username TEXT, status TEXT DEFAULT 'unknown',
+            since INTEGER, banned_at INTEGER, ban_type TEXT, added_at INTEGER,
+            added_by TEXT, PRIMARY KEY(user_id, username))""", commit=True)
+    try:
+        _q("ALTER TABLE ig_watch ADD COLUMN added_by TEXT", commit=True)
+    except Exception:
+        pass   # العمود موجود مسبقاً
 
 
-def _prefs(uid):
-    row = _q("SELECT * FROM uw_prefs WHERE user_id=?", (uid,), one=True)
-    if not row:
-        _q("INSERT OR IGNORE INTO uw_prefs(user_id) VALUES(?)", (uid,), commit=True)
-        row = _q("SELECT * FROM uw_prefs WHERE user_id=?", (uid,), one=True)
-    return dict(row) if row else {
-        "user_id": uid, "lang": "ar", "by_name": "", "msg_enabled": 1,
-        "custom_msg": "", "webhook": "", "gif_enabled": 1, "gif_id": "",
-    }
+def _rows(uid):
+    return _q("SELECT * FROM ig_watch WHERE user_id=? ORDER BY added_at DESC", (uid,), many=True)
 
 
-def _set_pref(uid, col, val):
-    _prefs(uid)
-    _q(f"UPDATE uw_prefs SET {col}=? WHERE user_id=?", (val, uid), commit=True)
+def _count(uid):
+    return _q("SELECT COUNT(*) c FROM ig_watch WHERE user_id=?", (uid,), one=True)["c"]
 
 
-# ───────────────────────── أدوات مساعدة ─────────────────────────
-def _clean_user(text):
-    u = (text or "").strip().lstrip("@").strip()
-    if "/" in u:
-        parts = [p for p in u.split("?")[0].split("/") if p]
-        u = parts[-1] if parts else ""
-    u = u.lstrip("@").strip().lower()
-    return u if _USER_RE.match(u) else ""
+def _by(uid):
+    name = _who.get(uid)
+    return f"@{name}" if name else "-"
 
 
-def _parse_users(raw):
-    found = []
-    seen = set()
-    for token in re.split(r"[\s,;]+", raw or ""):
-        u = _clean_user(token)
-        if u and u not in seen:
-            seen.add(u)
-            found.append(u)
-            if len(found) >= MAX_FILTER_USERS:
-                break
-    return found
+def _add_user(uid, username, ban_type=None):
+    """يضيف الحساب ويحدد حالته الأولية. يرجع الحالة المحفوظة."""
+    now = int(time.time())
+    st = _check_username(username)
+    if st == "active":
+        status, banned_at = "active", None
+    elif st == "unknown":
+        status, banned_at = "unknown", None
+    else:                       # missing: نعدّه محظوراً بانتظار الفك
+        status, banned_at = "banned", now
+    _q("INSERT OR REPLACE INTO ig_watch(user_id,username,status,since,banned_at,ban_type,added_at,added_by) "
+       "VALUES(?,?,?,?,?,?,?,?)", (uid, username, status, now, banned_at, ban_type, now, _by(uid)), commit=True)
+    return status
 
 
-def _format_tat(seconds):
-    seconds = max(0, int(seconds))
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h}h {m}m {s}s"
+def _remove(uid, usernames):
+    for u in usernames:
+        _q("DELETE FROM ig_watch WHERE user_id=? AND username=?", (uid, u), commit=True)
 
 
-def _now_str():
-    return datetime.now(IRAQ_TZ).strftime("%m/%d/%Y %I:%M:%S %p")
+# ───────────────────────── الرسائل ─────────────────────────
+import os as _os
+ASSET_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "assets")
+ASSETS = {"unban": "unban.gif", "wait": "wait.gif", "eye": "eye.gif", "hands": "hands.gif"}
+
+
+def _send_anim(chat_id, text, kb, key):
+    """يرسل GIF حسب الحالة (unban = تم الفك، wait = بانتظار الفك) والنص كـ Caption.
+    يحفظ file_id بعد أول إرسال، فلا يُرفع الملف مرة أخرى."""
+    fkey = f"gif_fid:{key}"
+    try:
+        fid = _get_setting(fkey, "")
+        if fid:
+            return _bot.send_animation(chat_id, fid, caption=text, reply_markup=kb)
+        path = _os.path.join(ASSET_DIR, ASSETS[key])
+        if _os.path.exists(path):
+            with open(path, "rb") as fh:
+                m = _bot.send_animation(chat_id, fh, caption=text, reply_markup=kb)
+            anim = getattr(m, "animation", None)
+            if anim is not None:
+                _set_setting(fkey, anim.file_id)
+            return m
+    except Exception:
+        log.exception("فشل إرسال الصورة المتحركة")
+    return _bot.send_message(chat_id, text, reply_markup=kb)
+
+
+def _local(epoch):
+    return datetime.fromtimestamp(epoch, _tz or timezone.utc)
+
+
+def fmt_date(epoch):
+    """اليوم/الشهر/السنة"""
+    return _local(epoch).strftime("%d/%m/%Y")
+
+
+def fmt_clock(epoch):
+    """الساعة:الدقائق:الثواني صباحاً أو مساءً"""
+    d = _local(epoch)
+    return d.strftime("%I:%M:%S") + (" صباحاً" if d.hour < 12 else " مساءً")
+
+
+def unban_text(username, tat_s, when, by, ban_type=None):
+    return (f"✅ تم تنشيط الحساب\n"
+            f"يمكنك استخدام @{username} مرة أخرى\n"
+            f"TAT: {fmt_tat(tat_s)}\n"
+            f"الوقت: {fmt_date(when)}\n"
+            f"الساعه: {fmt_clock(when)}\n"
+            f"نوع الباند: {ban_type or 'غير محدد'}\n"
+            f"بواسطة: {by}")
+
+
+def ban_text(username, ban_type, when, by):
+    return (f"🚨 تم باند الحساب\n"
+            f"الحساب: @{username}\n"
+            f"نوع الباند: {ban_type or 'غير محدد'}\n"
+            f"الوقت: {fmt_date(when)}\n"
+            f"الساعه: {fmt_clock(when)}\n"
+            f"بواسطة: {by}")
+
+
+def _ig_url(username):
+    return f"https://www.instagram.com/{username}/"
+
+
+# ───────────────────────── المراقبة الدورية ─────────────────────────
+def _apply(r, new):
+    """يطبّق نتيجة الفحص على سجل واحد ويرسل الإشعار المناسب."""
+    uid, u, old = r["user_id"], r["username"], r["status"]
+    if new == "unknown":
+        return
+    now = int(time.time())
+    if new == "active":
+        if old == "banned":
+            tat = now - (r["banned_at"] or now)
+            _q("UPDATE ig_watch SET status='active', since=?, banned_at=NULL WHERE user_id=? AND username=?",
+               (now, uid, u), commit=True)
+            txt = unban_text(u, tat, now, r["added_by"] or "-", r["ban_type"])
+            try:
+                _send_anim(uid, txt, None, "unban")
+            except Exception:
+                pass
+            pub = _get_setting(f"pub:{uid}", "")
+            if pub:
+                try:
+                    _send_anim(pub, txt, None, "unban")
+                except Exception:
+                    log.warning("تعذر النشر في القناة %s", pub)
+        elif old != "active":
+            _q("UPDATE ig_watch SET status='active', since=? WHERE user_id=? AND username=?",
+               (now, uid, u), commit=True)
+    elif new == "missing" and old in ("active", "unknown"):
+        _q("UPDATE ig_watch SET status='banned', banned_at=? WHERE user_id=? AND username=?",
+           (now, uid, u), commit=True)
+        try:
+            _send_anim(uid, ban_text(u, r["ban_type"], now, r["added_by"] or "-"), None, "wait")
+        except Exception:
+            pass
+
+
+def _process_row(r):
+    """فحص سجل واحد (يُستخدم عند الحاجة لفحص فردي)."""
+    _apply(r, _check_username(r["username"]))
+
+
+def _run_cycle():
+    """فحص كل يوزر فريد مرة واحدة، ثم تطبيق النتيجة على كل المراقبين له."""
+    rows = _q("SELECT * FROM ig_watch", many=True)
+    by_name = {}
+    for r in rows:
+        by_name.setdefault(r["username"], []).append(r)
+    for name, watchers in by_name.items():
+        try:
+            new = _check_username(name)
+            for r in watchers:
+                try:
+                    _apply(r, new)
+                except Exception:
+                    log.exception("فشل تطبيق نتيجة %s", name)
+        except Exception:
+            log.exception("فشل فحص %s", name)
+        time.sleep(PER_CHECK_SLEEP)
+
+
+def _watch_loop():
+    while True:
+        time.sleep(CHECK_EVERY)
+        try:
+            _run_cycle()
+        except Exception:
+            log.exception("حلقة المراقبة فشلت")
+
+
+# ───────────────────────── الواجهة ─────────────────────────
+def _send(chat_id, uid, text, kb=None, gif=True):
+    """يرسل الصورة المتحركة مع النص كـ Caption، وإن لم تُحفظ صورة يرسل النص فقط."""
+    if not gif:
+        return _bot.send_message(chat_id, text, reply_markup=kb)
+    gif_id = _get_setting("unlock_gif", "")
+    if gif_id:
+        return _bot.send_animation(chat_id, gif_id, caption=text, reply_markup=kb)
+    return _send_anim(chat_id, text, kb, "eye")
+
+
+def _lang(uid):
+    return _get_setting(f"lang:{uid}", "ar") or "ar"
 
 
 def _kb(rows):
     kb = types.InlineKeyboardMarkup(row_width=2)
     for row in rows:
-        kb.row(*row)
+        kb.row(*[b for b in row])
     return kb
 
 
@@ -135,613 +304,275 @@ def _btn(text, cb):
     return types.InlineKeyboardButton(text, callback_data=cb)
 
 
-def _send_or_edit(chat_id, text, kb=None, uid=None, message=None):
-    p = _prefs(uid) if uid else {"gif_enabled": 1, "gif_id": ""}
-    gif = (p.get("gif_id") or DEFAULT_GIF) if p.get("gif_enabled", 1) else ""
-
-    if message is not None:
-        try:
-            if message.content_type == "animation" and gif:
-                return _bot.edit_message_caption(
-                    text, chat_id, message.message_id, reply_markup=kb
-                )
-            if message.content_type == "text" and not gif:
-                return _bot.edit_message_text(
-                    text, chat_id, message.message_id, reply_markup=kb
-                )
-        except Exception as e:
-            if "not modified" in str(e).lower():
-                return message
-
-    if gif:
-        try:
-            return _bot.send_animation(chat_id, gif, caption=text, reply_markup=kb)
-        except Exception:
-            log.warning("تعذر إرسال GIF، سيتم الإرسال كنص.")
-    return _bot.send_message(chat_id, text, reply_markup=kb)
+def _main_kb():
+    return _kb([
+        [_btn("مفرد", "uw:single"), _btn("قائمة", "uw:list")],
+        [_btn("فلترة قائمة", "uw:filter"), _btn("مراقب الباند", "uw:band")],
+        [_btn("حساباتي", "uw:mine")],
+        [_btn("حذف حساب من قائمتي", "uw:del")],
+        [_btn("الإعدادات", "uw:settings"), _btn("LANG • اللغة", "uw:lang")],
+    ])
 
 
-def _post_webhook(url, payload):
-    if not url or not url.startswith(("http://", "https://")):
-        return
-    try:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={"Content-Type": "application/json", "User-Agent": "AshzBot/1.0"},
-            method="POST",
-        )
-        urllib.request.urlopen(req, timeout=10).read()
-    except Exception as e:
-        log.warning("فشل إرسال Webhook: %s", e)
+MAIN_TITLE = "راصد الحسابات"
 
 
-# ───────────────────────── فحص حالة حساب إنستغرام ─────────────────────────
-def check_instagram_status(username):
-    """
-    يرجع:
-      'active'   -> الحساب ظاهر ونشط
-      'inactive' -> الحساب غير موجود أو معطّل/مبند
-      None       -> تعذر التأكد (Rate Limit أو خطأ شبكة)
-    """
-    url = f"https://www.instagram.com/{username}/"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-            ),
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            body = resp.read().decode("utf-8", "ignore")
-            low = body.lower()
-            if (
-                "page isn't available" in low
-                or "sorry, this page" in low
-                or "broken" in low and "link you followed" in low
-            ):
-                return "inactive"
-            if f'property="og:title"' in low or f"@{username}" in low:
-                return "active"
-            return None
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return "inactive"
-        if e.code in (401, 429, 403):
-            return None
-        return None
-    except Exception:
-        return None
+def show_main(chat_id, uid):
+    """صورة واحدة (wait.gif) مع العنوان والأزرار ملتصقة بها في رسالة واحدة."""
+    _send_anim(chat_id, MAIN_TITLE, _main_kb(), "wait")
 
 
-# ───────────────────────── النصوص والأزرار ─────────────────────────
-def _main_view(uid):
-    p = _prefs(uid)
-    ar = p["lang"] != "en"
-    title = "‹ راصد الحسابات ›" if ar else "‹ Monitor v2 ›"
-    rows = [
-        [_btn("قائمة" if ar else "List", "uw:list"), _btn("مفرد" if ar else "Single", "uw:single")],
-        [_btn("مراقب الباند" if ar else "Ban Monitor", "uw:ban"), _btn("فلترة قائمة" if ar else "Filter List", "uw:filter")],
-        [_btn("حساباتي" if ar else "My Accounts", "uw:my:0")],
-        [_btn("حذف حساب من قائمتي" if ar else "Delete Account", "uw:del:0")],
-        [_btn("الإعدادات" if ar else "Settings", "uw:settings"), _btn("اللغة • LANG", "uw:lang")],
-        [_btn("🔙 رجوع للقائمة الرئيسية" if ar else "🔙 Main Menu", "menu")],
-    ]
-    return title, _kb(rows)
+def _back_row():
+    return [_btn("الرئيسية", "uw:main")]
 
 
-def _settings_view(uid):
-    p = _prefs(uid)
-    ar = p["lang"] != "en"
-    name = p["by_name"] or ("لا يوجد ❌" if ar else "None ❌")
-    if p["msg_enabled"]:
-        msg_s = (p["custom_msg"] or ("تم فك الباند (افتراضي)" if ar else "Unbanned (default)")) + " ✅"
-    else:
-        msg_s = "معطل ❌" if ar else "Disabled ❌"
-    wh = p["webhook"] or ("لا يوجد ❌" if ar else "None ❌")
-    gif_s = ("مفعل ✅" if ar else "Enabled ✅") if p["gif_enabled"] else ("معطل ❌" if ar else "Disabled ❌")
-    lang_s = "العربية" if ar else "ENGLISH"
-    text = (
-        f"‹ {'الإعدادات' if ar else 'Settings'} ›\n\n"
-        f"{'الاسم' if ar else 'Name'}: {name}\n"
-        f"{'الرسالة' if ar else 'Message'}: {msg_s}\n"
-        f"{'الويب هوك' if ar else 'Webhook'}: {wh}\n"
-        f"gif: {gif_s}\n"
-        f"{'اللغة' if ar else 'Language'}: {lang_s}"
-    )
-    rows = [
-        [_btn("تعيين الاسم" if ar else "Set Name", "uw:s:name"), _btn("الويب هوك" if ar else "Webhook", "uw:s:wh")],
-        [_btn("تعيين الرسالة" if ar else "Set Msg", "uw:s:msg"),
-         _btn(f"{'الرسالة' if ar else 'Msg'}: {'مفعل' if p['msg_enabled'] else 'معطل'}", "uw:s:msgtog")],
-        [_btn("تعيين gif" if ar else "Set GIF", "uw:s:gif"),
-         _btn(f"gif: {'مفعل ✅' if p['gif_enabled'] else 'معطل ❌'}", "uw:s:giftog")],
-        [_btn("مسح الاسم" if ar else "Clear Name", "uw:s:clrname"),
-         _btn("استعادة الرسالة" if ar else "Reset Msg", "uw:s:rstmsg")],
-        [_btn("مسح الويب هوك" if ar else "Clear Webhook", "uw:s:clrwh"),
-         _btn("استعادة gif" if ar else "Reset GIF", "uw:s:rstgif")],
-        [_btn("اللغة • LANG", "uw:lang"), _btn("رجوع" if ar else "Back", "uw:main")],
-    ]
-    return text, _kb(rows)
+def _ask_single(chat_id, uid):
+    msg = _send(chat_id, uid, "👤 مراقبة حساب مفرد\n\nأرسل اليوزر: (مثال: @x.98)",
+                _kb([[_btn("إلغاء", "uw:cancel")]]))
+    _bot.register_next_step_handler(msg, _on_single_user)
 
 
-def _lang_view(uid):
-    p = _prefs(uid)
-    ar = p["lang"] != "en"
-    text = (
-        f"‹ {'اللغة • اختيار اللغة' if ar else 'Language'} ›\n\n"
-        f"{'اللغة الحالية' if ar else 'Current'}: {'العربية' if ar else 'ENGLISH'}\n\n"
-        f"{'اختر لغة واجهة البوت المفضلة:' if ar else 'Choose your preferred language:'}"
-    )
-    rows = [
-        [_btn("‹ العربية ›" if ar else "العربية", "uw:setlang:ar"),
-         _btn("‹ ENGLISH ›" if not ar else "ENGLISH", "uw:setlang:en")],
-        [_btn("الإعدادات" if ar else "Settings", "uw:settings"),
-         _btn("الرئيسية" if ar else "Home", "uw:main")],
-    ]
-    return text, _kb(rows)
+def _on_single_user(m):
+    chat_id, uid = m.chat.id, m.from_user.id
+    if not m.text or m.text.startswith("/"):
+        return _send(chat_id, uid, "تم الإلغاء.", _main_kb())
+    users = parse_users(m.text)
+    if not users:
+        msg = _send(chat_id, uid, "❌ يوزر إنستغرام غير صالح. أرسله مرة أخرى:",
+                    _kb([[_btn("إلغاء", "uw:cancel")]]))
+        return _bot.register_next_step_handler(msg, _on_single_user)
+    u = users[0]
+    msg = _send(chat_id, uid,
+                f"الحساب › @{u}\n\nنوع الباند (اختياري):\n"
+                "أرسل نوع الباند (مثال: commercial أو impersonation أو 180 days)\n"
+                "أو اضغط تخطي للمتابعة بدون نوع:",
+                _kb([[_btn("تخطي", f"uw:skip:{u}"), _btn("إلغاء", "uw:cancel")]]))
+    _bot.register_next_step_handler(msg, _on_ban_type, u)
 
 
-def _list_accounts(uid, watch_type="unlock", page=0, for_delete=False):
-    rows = _q(
-        "SELECT * FROM uw_watches WHERE user_id=? AND watch_type=? ORDER BY id DESC",
-        (uid, watch_type),
-        many=True,
-    )
-    ar = _prefs(uid)["lang"] != "en"
+def _on_ban_type(m, username):
+    chat_id, uid = m.chat.id, m.from_user.id
+    if not m.text or m.text.startswith("/"):
+        return _send(chat_id, uid, "تم الإلغاء.", _main_kb())
+    _finish_single(chat_id, uid, username, m.text.strip()[:60])
+
+
+def _finish_single(chat_id, uid, username, ban_type):
+    status = _add_user(uid, username, ban_type)
+    _send_anim(chat_id,
+          f"جاري المراقبة\nالحساب: @{username}\nالنمط: مفرد\n"
+          f"الحالة: {LABEL[status]}\nالإضافة: {fmt_day_ts(int(time.time()))}",
+          _kb([[types.InlineKeyboardButton("فتح في انستقرام ↗", url=_ig_url(username))],
+               [_btn("الرئيسية", "uw:main"), _btn("حساباتي", "uw:mine")]]), "wait")
+
+
+def _ask_list(chat_id, uid):
+    _send(chat_id, uid, "📋 قائمة اليوزرات\n\nأرسل اليوزرات أو ملف .txt",
+          _kb([[_btn("حذف", "uw:del"), _btn("إضافة للمراقبة", "uw:addlist")],
+               [_btn("فلترة (بدون مراقبة)", "uw:filter")],
+               [_btn("رجوع", "uw:main")]]))
+
+
+def _ask_text_input(chat_id, uid, title, hint, mode):
+    msg = _send(chat_id, uid, f"{title}\n\n{hint}", _kb([[_btn("إلغاء", "uw:cancel")]]))
+    _bot.register_next_step_handler(msg, _on_list_input, mode)
+
+
+def _read_text(m):
+    if m.document and (m.document.file_name or "").lower().endswith(".txt"):
+        raw = _bot.download_file(_bot.get_file(m.document.file_id).file_path)
+        return raw.decode("utf-8", "ignore")
+    return m.text or ""
+
+
+def _on_list_input(m, mode):
+    chat_id, uid = m.chat.id, m.from_user.id
+    if (m.text or "").startswith("/"):
+        return _send(chat_id, uid, "تم الإلغاء.", _main_kb())
+    users = parse_users(_read_text(m))
+    limit = MAX_FILTER if mode == "filter" else MAX_ADD
+    if not users:
+        msg = _send(chat_id, uid, "❌ لم أجد يوزرات إنستغرام صالحة. أرسلها مرة أخرى:",
+                    _kb([[_btn("إلغاء", "uw:cancel")]]))
+        return _bot.register_next_step_handler(msg, _on_list_input, mode)
+    if len(users) > limit:
+        users = users[:limit]
+    if mode == "filter":
+        def run():
+            res = {"active": 0, "missing": 0, "unknown": 0}
+            for u in users:
+                st = _check_username(u)
+                res[st] = res.get(st, 0) + 1
+                time.sleep(PER_CHECK_SLEEP)
+            _send(chat_id, uid, f"🔍 نتيجة الفلترة (بدون مراقبة)\nعدد: {len(users)}\n"
+                  f"نشط: {res['active']}\nغير موجود: {res['missing']}\nتعذّر التحقق: {res['unknown']}",
+                  _main_kb())
+        threading.Thread(target=run, daemon=True).start()
+        return _send(chat_id, uid, f"⏳ جارٍ فحص {len(users)} يوزر، سأرسل النتيجة عند الانتهاء.")
+    for u in users:
+        _add_user(uid, u)
+    _send(chat_id, uid, f"✅ تمت إضافة {len(users)} يوزر للمراقبة (ستتم مراقبة الحسابات المبندة).",
+          _main_kb())
+
+
+def _ask_band(chat_id, uid):
+    msg = _send(chat_id, uid,
+                f"مراقب الباند\n\nالحسابات المراقبة حالياً: {_count(uid)}\n"
+                "أرسل يوزر نشط (أو قائمة / ملف .txt) لمراقبته:\n"
+                "(سيصلك إشعار فوري مع الوقت والتفاصيل عند الباند)",
+                _kb([[_btn("حذف", "uw:del"), _btn("إضافة", "uw:bandadd")],
+                     [_btn("حسابات الباند", "uw:bands")],
+                     [_btn("رجوع", "uw:main")]]))
+    _bot.register_next_step_handler(msg, _on_band_input)
+
+
+def _on_band_input(m):
+    chat_id, uid = m.chat.id, m.from_user.id
+    if (m.text or "").startswith("/"):
+        return _send(chat_id, uid, "تم الإلغاء.", _main_kb())
+    users = parse_users(_read_text(m))
+    if not users:
+        msg = _send(chat_id, uid, "❌ لم أجد يوزراً صالحاً. أرسله مرة أخرى:",
+                    _kb([[_btn("إلغاء", "uw:cancel")]]))
+        return _bot.register_next_step_handler(msg, _on_band_input)
+    users = users[:MAX_ADD]
+    last = None
+    for u in users:
+        last = (u, _add_user(uid, u))
+    if len(users) == 1:
+        u, status = last
+        return _send_anim(chat_id,
+                     f"مراقبة الباند\nالحساب: @{u}\nالنمط: مراقب الباند\n"
+                     f"الحالة: {LABEL[status]}\nالإضافة: {fmt_day_ts(int(time.time()))}",
+                     _kb([[types.InlineKeyboardButton("فتح في انستقرام ↗", url=_ig_url(u))],
+                          [_btn("الرئيسية", "uw:main"), _btn("حساباتي", "uw:mine"),
+                           _btn("مراقب الباند", "uw:band")]]), "wait")
+    _send(chat_id, uid, f"✅ تمت إضافة {len(users)} حساب للمراقبة.", _main_kb())
+
+
+def _show_mine(chat_id, uid):
+    rows = _rows(uid)
     if not rows:
-        txt = ("لا توجد حسابات للحذف." if for_delete else "لا توجد حسابات.") if ar else (
-            "No accounts to delete." if for_delete else "No accounts."
-        )
-        return txt, _kb([[_btn("رجوع" if ar else "Back", "uw:ban" if watch_type == "ban" else "uw:main")]])
-
-    per_page = 10
-    total = len(rows)
-    start = page * per_page
-    chunk = rows[start:start + per_page]
-    lines = [f"عدد الحسابات: {total}" if ar else f"Total: {total}", ""]
-    kb_rows = []
-    for r in chunk:
-        st = r["last_status"] or "..."
-        bt = f" ({r['ban_type']})" if r["ban_type"] else ""
-        lines.append(f"• @{r['username']} — {st}{bt}")
-        if for_delete:
-            kb_rows.append([_btn(f"🗑 @{r['username']}", f"uw:rm:{r['id']}:{watch_type}")])
-
-    nav = []
-    if page > 0:
-        tag = "del" if for_delete else ("bmy" if watch_type == "ban" else "my")
-        nav.append(_btn("◀", f"uw:{tag}:{page - 1}"))
-    if start + per_page < total:
-        tag = "del" if for_delete else ("bmy" if watch_type == "ban" else "my")
-        nav.append(_btn("▶", f"uw:{tag}:{page + 1}"))
-    if nav:
-        kb_rows.append(nav)
-    kb_rows.append([_btn("رجوع" if ar else "Back", "uw:ban" if watch_type == "ban" else "uw:main")])
-    return "\n".join(lines), _kb(kb_rows)
+        return _send(chat_id, uid, "لا توجد حسابات مراقبة حالياً.", _main_kb())
+    lines = "\n".join(f"• @{r['username']} — {LABEL.get(r['status'], r['status'])}" for r in rows)
+    active = sum(1 for r in rows if r["status"] == "active")
+    banned = sum(1 for r in rows if r["status"] == "banned")
+    other = len(rows) - active - banned
+    stats = f"المرصود: {len(rows)} | النشط: {active} | المعطل: {banned} | غير ذلك: {other}"
+    _send(chat_id, uid, f"حساباتي ({len(rows)}):\n{stats}\n\n{lines}", _main_kb())
 
 
-# ───────────────────────── إضافة وحذف الحسابات ─────────────────────────
-def _add_watch(uid, username, watch_type="unlock", ban_type=""):
-    _q(
-        """INSERT OR REPLACE INTO uw_watches(user_id, username, watch_type, ban_type, last_status, added_at, notified)
-           VALUES(?, ?, ?, ?, '', ?, 0)""",
-        (uid, username, watch_type, ban_type[:64], time.time()),
-        commit=True,
-    )
+def _show_bands(chat_id, uid):
+    rows = [r for r in _rows(uid) if r["status"] == "banned"]
+    if not rows:
+        return _send(chat_id, uid, "لا توجد حسابات مبندة حالياً.", _main_kb())
+    lines = "\n".join(f"• @{r['username']} — منذ {fmt_day_ts(r['banned_at'] or int(time.time()))}" for r in rows)
+    _send(chat_id, uid, f"🚫 حسابات الباند ({len(rows)}):\n{lines}", _main_kb())
 
 
-def _remove_watch(uid, username, watch_type="unlock"):
-    _q(
-        "DELETE FROM uw_watches WHERE user_id=? AND username=? AND watch_type=?",
-        (uid, username, watch_type),
-        commit=True,
-    )
+def _ask_delete(chat_id, uid):
+    msg = _send(chat_id, uid, "حذف حساب من قائمتي\n\nأرسل اليوزرات المراد حذفها:",
+                _kb([[_btn("إلغاء", "uw:cancel")]]))
+    _bot.register_next_step_handler(msg, _on_delete)
 
 
-# ───────────────────────── عامل الرصد في الخلفية ─────────────────────────
-def _send_alert(row, event, tat_str, now_str):
-    uid = row["user_id"]
-    username = row["username"]
-    p = _prefs(uid)
-    by = p["by_name"] or DEFAULT_BY
-    lines = []
-    if event == "unlock":
-        if p["msg_enabled"] and p["custom_msg"]:
-            lines.append(p["custom_msg"])
-        lines.append(f"You can use @{username} again")
-    else:
-        lines.append(f"@{username} has been banned")
-    if row["ban_type"]:
-        lines.append(f"Ban Type: {row['ban_type']}")
-    lines.append(f"TAT: {tat_str}")
-    lines.append(f"Time: {now_str}")
-    if by:
-        lines.append(f"By: {by}")
-    text = "\n".join(lines)
-
-    gif = (p.get("gif_id") or DEFAULT_GIF) if p.get("gif_enabled", 1) else ""
-    try:
-        if gif:
-            _bot.send_animation(uid, gif, caption=text)
-        else:
-            _bot.send_message(uid, text)
-    except Exception as e:
-        log.warning("تعذر إرسال إشعار لـ %s: %s", uid, e)
-
-    if p.get("webhook"):
-        _post_webhook(p["webhook"], {
-            "event": event,
-            "username": username,
-            "ban_type": row["ban_type"] or "",
-            "tat": tat_str,
-            "time": now_str,
-            "by": by,
-        })
+def _on_delete(m):
+    chat_id, uid = m.chat.id, m.from_user.id
+    if (m.text or "").startswith("/"):
+        return _send(chat_id, uid, "تم الإلغاء.", _main_kb())
+    users = parse_users(_read_text(m))
+    _remove(uid, users)
+    _send(chat_id, uid, f"🗑 تم حذف {len(users)} حساب من قائمتك.", _main_kb())
 
 
-def _monitor_loop():
-    while True:
-        try:
-            rows = _q("SELECT * FROM uw_watches WHERE notified=0", many=True)
-            if not rows:
-                time.sleep(CHECK_INTERVAL)
-                continue
-
-            by_user = {}
-            for r in rows:
-                by_user.setdefault(r["username"], []).append(dict(r))
-
-            for username, watchers in by_user.items():
-                status = check_instagram_status(username)
-                if status is None:
-                    time.sleep(2)
-                    continue
-                now_ts = time.time()
-                now_s = _now_str()
-                for w in watchers:
-                    _q("UPDATE uw_watches SET last_status=? WHERE id=?", (status, w["id"]), commit=True)
-                    if w["watch_type"] == "unlock" and status == "active":
-                        _q("UPDATE uw_watches SET notified=1 WHERE id=?", (w["id"],), commit=True)
-                        _send_alert(w, "unlock", _format_tat(now_ts - w["added_at"]), now_s)
-                    elif w["watch_type"] == "ban" and status == "inactive":
-                        _q("UPDATE uw_watches SET notified=1 WHERE id=?", (w["id"],), commit=True)
-                        _send_alert(w, "ban", _format_tat(now_ts - w["added_at"]), now_s)
-                time.sleep(1.5)
-        except Exception:
-            log.exception("خطأ في حلقة راصد الحسابات")
-        time.sleep(CHECK_INTERVAL)
+def _ask_pub(chat_id, uid):
+    msg = _send(chat_id, uid,
+                "📢 ربط قناة النشر\n\nأرسل يوزر قناتك (مثال: @mychannel) لنشر إشعار فك الباند فيها.\n"
+                "ملاحظة: يجب أن يكون البوت مشرفاً في القناة.",
+                _kb([[_btn("إلغاء", "uw:cancel")]]))
+    _bot.register_next_step_handler(msg, _on_pub)
 
 
-def _run_filter(chat_id, uid, usernames):
-    active, inactive, unknown = [], [], []
-    for u in usernames:
-        st = check_instagram_status(u)
-        if st == "active":
-            active.append(u)
-        elif st == "inactive":
-            inactive.append(u)
-        else:
-            unknown.append(u)
-        time.sleep(0.5)
-
-    summary = (
-        f"‹ نتيجة فلترة القائمة ›\n\n"
-        f"✅ نشط: {len(active)}\n"
-        f"🚫 معطّل/غير متاح: {len(inactive)}\n"
-        f"⚠️ غير مؤكد: {len(unknown)}"
-    )
-    _bot.send_message(chat_id, summary)
-    for title, items, fname in (
-        ("نشط", active, "active.txt"),
-        ("معطّل", inactive, "inactive.txt"),
-    ):
-        if items:
-            buf = io.BytesIO(("\n".join(items)).encode("utf-8"))
-            buf.name = fname
-            _bot.send_document(chat_id, buf, caption=f"{title}: {len(items)}")
+def _on_pub(m):
+    chat_id, uid = m.chat.id, m.from_user.id
+    ch = (m.text or "").strip()
+    if not re.match(r"^@[A-Za-z][A-Za-z0-9_]{4,}$", ch):
+        return _send(chat_id, uid, "❌ يوزر قناة غير صالح، ألغيت العملية.", _main_kb())
+    _set_setting(f"pub:{uid}", ch)
+    _send(chat_id, uid, f"✅ تم ربط قناة النشر: {ch}", _main_kb())
 
 
-# ───────────────────────── الربط مع main.py ─────────────────────────
-def setup(bot, *, q, gate, is_admin, back_markup, get_setting, set_setting):
-    global _bot, _q, _gate, _is_admin, _back_markup, _get_setting, _set_setting, _worker_started
-    _bot = bot
-    _q = q
-    _gate = gate
-    _is_admin = is_admin
-    _back_markup = back_markup
-    _get_setting = get_setting
-    _set_setting = set_setting
+def _settings_kb():
+    return _kb([[_btn("📢 ربط قناة النشر", "uw:pub")],
+                [_btn("الرئيسية", "uw:main")]])
+
+
+def _lang_kb():
+    return _kb([[_btn("« العربية »", "uw:setlang:ar"), _btn("ENGLISH", "uw:setlang:en")],
+                [_btn("الرئيسية", "uw:main"), _btn("الإعدادات", "uw:settings")]])
+
+
+# ───────────────────────── الربط ─────────────────────────
+def setup(bot, *, q, gate, is_admin, back_markup, get_setting, set_setting,
+          owner_username="", tz=None):
+    global _bot, _q, _gate, _is_admin, _get_setting, _set_setting, _owner, _tz
+    _bot, _q, _gate, _is_admin = bot, q, gate, is_admin
+    _get_setting, _set_setting = get_setting, set_setting
+    _owner = (owner_username or "").lstrip("@")
+    _tz = tz
+    _init_db()
+    threading.Thread(target=_watch_loop, daemon=True).start()
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("uw:") or c.data == "unlock_main")
+    def cb_unlock(c):
+        chat_id, uid = c.message.chat.id, c.from_user.id
+        _who[uid] = c.from_user.username
+        bot.answer_callback_query(c.id)
+        blocked = gate(uid)
+        if blocked:
+            return bot.send_message(chat_id, blocked)
+        bot.clear_step_handler_by_chat_id(chat_id)
+        action = (c.data.split(":", 1)[1] if ":" in c.data else "main")
+        if action in ("main",):
+            show_main(chat_id, uid)
+        elif action == "single":
+            _ask_single(chat_id, uid)
+        elif action == "list":
+            _ask_list(chat_id, uid)
+        elif action == "addlist":
+            _ask_text_input(chat_id, uid, "إضافة للمراقبة",
+                            f"أرسل اليوزرات أو ارفع ملف .txt (بحد أقصى {MAX_ADD}): (ستتم مراقبة الحسابات المبندة)",
+                            "add")
+        elif action == "filter":
+            _ask_text_input(chat_id, uid, "فلترة القائمة",
+                            f"أرسل اليوزرات أو ارفع ملف .txt (بحد أقصى {MAX_FILTER:,}): "
+                            "(فحص فقط — بدون إضافة للمراقبة)", "filter")
+        elif action == "band":
+            _ask_band(chat_id, uid)
+        elif action == "bandadd":
+            msg = _send(chat_id, uid, "مراقب الباند\n\nأرسل يوزر نشط (أو قائمة / ملف .txt):",
+                        _kb([[_btn("إلغاء", "uw:cancel")]]))
+            _bot.register_next_step_handler(msg, _on_band_input)
+        elif action == "bands":
+            _show_bands(chat_id, uid)
+        elif action == "mine":
+            _show_mine(chat_id, uid)
+        elif action == "del":
+            _ask_delete(chat_id, uid)
+        elif action == "settings":
+            _send(chat_id, uid, "⚙️ الإعدادات", _settings_kb())
+        elif action == "pub":
+            _ask_pub(chat_id, uid)
+        elif action == "lang":
+            _send(chat_id, uid,
+                  f"اللغة • اختيار اللغة\n\nاللغة الحالية: {'العربية' if _lang(uid) == 'ar' else 'English'}\n"
+                  "اختر لغة واجهة البوت المفضلة:", _lang_kb())
+        elif action.startswith("setlang:"):
+            _set_setting(f"lang:{uid}", action.split(":", 1)[1])
+            _send(chat_id, uid, "✅ تم تغيير اللغة.", _main_kb())
+        elif action == "cancel":
+            _send(chat_id, uid, "تم الإلغاء.", _main_kb())
+        elif action.startswith("skip:"):
+            _finish_single(chat_id, uid, action.split(":", 1)[1], None)
 
     _init_db()
-
-    if not _worker_started:
-        _worker_started = True
-        threading.Thread(target=_monitor_loop, daemon=True).start()
-
-    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("uw:"))
-    def on_uw_cb(c):
-        uid, chat_id = c.from_user.id, c.message.chat.id
-        blocked = _gate(uid)
-        if blocked:
-            bot.answer_callback_query(c.id, blocked, show_alert=True)
-            return
-        bot.answer_callback_query(c.id)
-        data = c.data
-        ar = _prefs(uid)["lang"] != "en"
-
-        if data == "uw:main":
-            with _state_lock:
-                _state.pop(uid, None)
-            t, kb = _main_view(uid)
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data == "uw:cancel":
-            with _state_lock:
-                _state.pop(uid, None)
-            t, kb = _main_view(uid)
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data == "uw:single":
-            t = "‹ مراقبة حساب مفرد ›\nأرسل اليوزر لمراقبته." if ar else "‹ Single Monitor ›\nSend username to monitor."
-            kb = _kb([[_btn("إضافة" if ar else "Add", "uw:single:add"), _btn("حذف" if ar else "Delete", "uw:single:del")],
-                      [_btn("رجوع" if ar else "Back", "uw:main")]])
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data in ("uw:single:add", "uw:single:del"):
-            mode = "single_add" if data.endswith("add") else "single_del"
-            with _state_lock:
-                _state[uid] = {"mode": mode}
-            t = "أرسل اليوزر الآن (مثال: @x.98):" if ar else "Send username now:"
-            _send_or_edit(chat_id, t, _kb([[_btn("إلغاء" if ar else "Cancel", "uw:cancel")]]), uid, c.message)
-            return
-
-        if data == "uw:skip_ban":
-            with _state_lock:
-                st = _state.pop(uid, None)
-            if st and st.get("username"):
-                _add_watch(uid, st["username"], "unlock", "")
-                _send_or_edit(chat_id, f"✅ تمت إضافة @{st['username']} للمراقبة.", _main_view(uid)[1], uid, c.message)
-            return
-
-        if data == "uw:list":
-            t = "‹ قائمة اليوزرات ›\nأرسل اليوزرات أو ملف .txt" if ar else "‹ Username List ›\nSend usernames or .txt file"
-            kb = _kb([
-                [_btn("إضافة للمراقبة" if ar else "Add", "uw:list:add"), _btn("حذف" if ar else "Delete", "uw:list:del")],
-                [_btn("فلترة (بدون مراقبة)" if ar else "Filter Only", "uw:filter")],
-                [_btn("رجوع" if ar else "Back", "uw:main")],
-            ])
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data in ("uw:list:add", "uw:list:del"):
-            mode = "list_add" if data.endswith("add") else "list_del"
-            with _state_lock:
-                _state[uid] = {"mode": mode}
-            t = "أرسل اليوزرات أو ارفع ملف .txt:" if ar else "Send usernames or upload .txt:"
-            _send_or_edit(chat_id, t, _kb([[_btn("إلغاء" if ar else "Cancel", "uw:cancel")]]), uid, c.message)
-            return
-
-        if data == "uw:filter":
-            with _state_lock:
-                _state[uid] = {"mode": "filter"}
-            t = (
-                "‹ فلترة القائمة ›\nأرسل اليوزرات أو ارفع ملف .txt (بحد أقصى 50,000):\n(فحص فقط — بدون إضافة للمراقبة)"
-                if ar else
-                "‹ Filter List ›\nSend usernames or .txt (max 50,000):\n(check only)"
-            )
-            _send_or_edit(chat_id, t, _kb([[_btn("إلغاء" if ar else "Cancel", "uw:cancel")]]), uid, c.message)
-            return
-
-        if data == "uw:ban":
-            cnt = _q("SELECT COUNT(*) c FROM uw_watches WHERE user_id=? AND watch_type='ban'", (uid,), one=True)["c"]
-            t = (
-                f"‹ مراقب الباند ›\n\nالحسابات المراقبة حالياً: {cnt}\n\n"
-                "أرسل يوزر نشط (أو قائمة / ملف .txt) لمراقبته:\n"
-                "(سيصلك إشعار فوري مع الوقت والتفاصيل عند الباند)"
-            )
-            kb = _kb([
-                [_btn("إضافة" if ar else "Add", "uw:ban:add"), _btn("حذف" if ar else "Delete", "uw:ban:del")],
-                [_btn("حسابات الباند" if ar else "Ban Accounts", "uw:bmy:0")],
-                [_btn("رجوع" if ar else "Back", "uw:main")],
-            ])
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data in ("uw:ban:add", "uw:ban:del"):
-            mode = "ban_add" if data.endswith("add") else "ban_del"
-            with _state_lock:
-                _state[uid] = {"mode": mode}
-            t = "أرسل اليوزر (أو قائمة / ملف .txt):" if ar else "Send username(s) or .txt:"
-            _send_or_edit(chat_id, t, _kb([[_btn("إلغاء" if ar else "Cancel", "uw:cancel")]]), uid, c.message)
-            return
-
-        if data.startswith(("uw:my:", "uw:bmy:", "uw:del:")):
-            _, tag, pstr = data.split(":", 2)
-            page = int(pstr) if pstr.isdigit() else 0
-            wt = "ban" if tag == "bmy" else "unlock"
-            t, kb = _list_accounts(uid, wt, page, for_delete=(tag == "del"))
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data.startswith("uw:rm:"):
-            parts = data.split(":")
-            wid = int(parts[2])
-            wt = parts[3] if len(parts) > 3 else "unlock"
-            _q("DELETE FROM uw_watches WHERE id=? AND user_id=?", (wid, uid), commit=True)
-            t, kb = _list_accounts(uid, wt, 0, for_delete=True)
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data == "uw:lang":
-            t, kb = _lang_view(uid)
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data.startswith("uw:setlang:"):
-            _set_pref(uid, "lang", data.split(":")[-1])
-            t, kb = _lang_view(uid)
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data == "uw:settings":
-            t, kb = _settings_view(uid)
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-            return
-
-        if data.startswith("uw:s:"):
-            act = data.split(":")[-1]
-            p = _prefs(uid)
-            if act == "msgtog":
-                _set_pref(uid, "msg_enabled", 0 if p["msg_enabled"] else 1)
-            elif act == "giftog":
-                _set_pref(uid, "gif_enabled", 0 if p["gif_enabled"] else 1)
-            elif act == "clrname":
-                _set_pref(uid, "by_name", "")
-            elif act == "rstmsg":
-                _set_pref(uid, "custom_msg", "")
-                _set_pref(uid, "msg_enabled", 1)
-            elif act == "clrwh":
-                _set_pref(uid, "webhook", "")
-            elif act == "rstgif":
-                _set_pref(uid, "gif_id", "")
-                _set_pref(uid, "gif_enabled", 1)
-            elif act in ("name", "msg", "wh", "gif"):
-                with _state_lock:
-                    _state[uid] = {"mode": f"set_{act}"}
-                prompts = {
-                    "name": "أرسل الاسم (سيظهر في سطر By:):",
-                    "msg": "أرسل نص الرسالة المخصصة عند فك الباند:",
-                    "wh": "أرسل رابط الويب هوك (http/https):",
-                    "gif": "أرسل صورة متحركة (GIF) الآن:",
-                }
-                _send_or_edit(chat_id, prompts[act], _kb([[_btn("إلغاء", "uw:settings")]]), uid, c.message)
-                return
-            t, kb = _settings_view(uid)
-            _send_or_edit(chat_id, t, kb, uid, c.message)
-
-    @bot.message_handler(
-        content_types=["text", "document", "animation"],
-        func=lambda m: m.from_user and m.from_user.id in _state and not (m.text or "").startswith("/"),
-    )
-    def on_uw_msg(m):
-        uid, chat_id = m.from_user.id, m.chat.id
-        with _state_lock:
-            st = _state.get(uid)
-        if not st:
-            return
-        mode = st["mode"]
-
-        if mode == "set_gif":
-            if m.animation:
-                _set_pref(uid, "gif_id", m.animation.file_id)
-                _set_pref(uid, "gif_enabled", 1)
-                with _state_lock:
-                    _state.pop(uid, None)
-                t, kb = _settings_view(uid)
-                _send_or_edit(chat_id, t, kb, uid)
-            else:
-                bot.send_message(chat_id, "أرسل ملف GIF من فضلك.")
-            return
-
-        raw = m.text or ""
-        if m.document:
-            try:
-                info = bot.get_file(m.document.file_id)
-                raw = bot.download_file(info.file_path).decode("utf-8", "ignore")
-            except Exception:
-                bot.send_message(chat_id, "تعذر قراءة الملف.")
-                return
-
-        if mode == "set_name":
-            _set_pref(uid, "by_name", raw.strip()[:64])
-            with _state_lock:
-                _state.pop(uid, None)
-            t, kb = _settings_view(uid)
-            _send_or_edit(chat_id, t, kb, uid)
-            return
-
-        if mode == "set_msg":
-            _set_pref(uid, "custom_msg", raw.strip()[:300])
-            _set_pref(uid, "msg_enabled", 1)
-            with _state_lock:
-                _state.pop(uid, None)
-            t, kb = _settings_view(uid)
-            _send_or_edit(chat_id, t, kb, uid)
-            return
-
-        if mode == "set_wh":
-            val = raw.strip()
-            if not val.startswith(("http://", "https://")):
-                bot.send_message(chat_id, "أرسل رابطاً يبدأ بـ http:// أو https://")
-                return
-            _set_pref(uid, "webhook", val)
-            with _state_lock:
-                _state.pop(uid, None)
-            t, kb = _settings_view(uid)
-            _send_or_edit(chat_id, t, kb, uid)
-            return
-
-        if mode == "single_ban_type":
-            _add_watch(uid, st["username"], "unlock", raw.strip()[:64])
-            with _state_lock:
-                _state.pop(uid, None)
-            _send_or_edit(chat_id, f"✅ تمت إضافة @{st['username']} للمراقبة.", _main_view(uid)[1], uid)
-            return
-
-        users = _parse_users(raw)
-        if not users:
-            bot.send_message(chat_id, "لم أجد يوزراً صالحاً. أرسل اليوزر بدون مسافات.")
-            return
-
-        if mode == "single_add":
-            u = users[0]
-            with _state_lock:
-                _state[uid] = {"mode": "single_ban_type", "username": u}
-            t = (
-                f"‹ الحساب › @{u}\n\n"
-                "نوع الباند (اختياري):\n"
-                "أرسل نوع الباند (مثال: impersonation أو commercial أو 180 days)\n"
-                "أو اضغط تخطي للمتابعة بدون نوع:"
-            )
-            kb = _kb([[_btn("تخطي", "uw:skip_ban"), _btn("إلغاء", "uw:cancel")]])
-            _send_or_edit(chat_id, t, kb, uid)
-            return
-
-        if mode == "single_del":
-            _remove_watch(uid, users[0], "unlock")
-            with _state_lock:
-                _state.pop(uid, None)
-            _send_or_edit(chat_id, f"🗑 تم حذف @{users[0]}.", _main_view(uid)[1], uid)
-            return
-
-        if mode in ("list_add", "ban_add"):
-            wt = "ban" if mode == "ban_add" else "unlock"
-            for u in users:
-                _add_watch(uid, u, wt, "")
-            with _state_lock:
-                _state.pop(uid, None)
-            _send_or_edit(chat_id, f"✅ تمت إضافة {len(users)} حساب للمراقبة.", _main_view(uid)[1], uid)
-            return
-
-        if mode in ("list_del", "ban_del"):
-            wt = "ban" if mode == "ban_del" else "unlock"
-            for u in users:
-                _remove_watch(uid, u, wt)
-            with _state_lock:
-                _state.pop(uid, None)
-            _send_or_edit(chat_id, f"🗑 تم حذف {len(users)} حساب.", _main_view(uid)[1], uid)
-            return
-
-        if mode == "filter":
-            with _state_lock:
-                _state.pop(uid, None)
-            bot.send_message(chat_id, f"⏳ جاري فحص {len(users)} يوزر...")
-            threading.Thread(target=_run_filter, args=(chat_id, uid, users), daemon=True).start()
