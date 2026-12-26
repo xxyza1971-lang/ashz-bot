@@ -4,6 +4,7 @@
 يُربط من main.py عبر audio_tools.setup(...) قبل معالجات الأزرار الأخرى.
 """
 import os
+import re
 import time
 import shutil
 import logging
@@ -52,7 +53,9 @@ _gate = None
 _back = None
 _missing = None
 _send_sub = None
-_state = {}          # uid -> dict(step, video, name, artist, cover)
+_state = {}          # uid -> dict(step, video, name, artist, cover, ts)
+STATE_TTL = 600      # تنتهي الجلسة بعد 10 دقائق من آخر خطوة
+_URL_RE = re.compile(r"https?://", re.I)
 _lock = threading.Lock()
 
 
@@ -89,21 +92,59 @@ def _back_kb():
 
 
 # ───────────── الخطوات ─────────────
+def _live(uid):
+    """يرجع جلسة المستخدم إن كانت فعّالة، وإلا يحذفها."""
+    st = _state.get(uid)
+    if not st:
+        return None
+    if time.time() - st.get("ts", 0) > STATE_TTL:
+        _state.pop(uid, None)
+        return None
+    st["ts"] = time.time()
+    return st
+
+
+def reset(uid):
+    """يُستدعى من main.py عند /start."""
+    _state.pop(uid, None)
+
+
+def _is_link(m):
+    text = getattr(m, "text", None)
+    return bool(text) and bool(_URL_RE.search(text))
+
+
+def _blocked(m):
+    """يمنع المحظورين والمشتركين بدون اشتراك من متابعة الجلسة."""
+    uid, chat_id = m.from_user.id, m.chat.id
+    b = _gate(uid)
+    if b:
+        reset(uid)
+        _bot.send_message(chat_id, b)
+        return True
+    if _missing(uid):
+        reset(uid)
+        _send_sub(chat_id)
+        return True
+    return False
+
+
 def _start(chat_id, uid):
     _state[uid] = {"step": "video", "video": None, "name": DEFAULT_NAME,
-                   "artist": DEFAULT_NAME, "cover": None}
+                   "artist": DEFAULT_NAME, "cover": None, "ts": time.time()}
     _send(chat_id, HELP_TEXT, _back_kb())
 
 
 def _ask(chat_id, uid, step):
     _state[uid]["step"] = step
+    _state[uid]["ts"] = time.time()
     text = {"name": NAME_TEXT, "artist": ARTIST_TEXT, "cover": COVER_TEXT}[step]
     _send(chat_id, text, _skip_kb(step))
 
 
 def _on_video(m):
     uid, chat_id = m.from_user.id, m.chat.id
-    st = _state.get(uid)
+    st = _live(uid)
     if not st or st["step"] != "video":
         return
     vid = m.video or m.document
@@ -118,7 +159,7 @@ def _on_video(m):
 
 def _on_text(m):
     uid, chat_id = m.from_user.id, m.chat.id
-    st = _state.get(uid)
+    st = _live(uid)
     if not st:
         return
     if st["step"] == "video":
@@ -135,7 +176,7 @@ def _on_text(m):
 
 def _on_photo(m):
     uid, chat_id = m.from_user.id, m.chat.id
-    st = _state.get(uid)
+    st = _live(uid)
     if not st or st["step"] != "cover" or not m.photo:
         return
     st["cover"] = m.photo[-1].file_id
@@ -143,7 +184,7 @@ def _on_photo(m):
 
 
 def _skip(chat_id, uid, step):
-    st = _state.get(uid)
+    st = _live(uid)
     if not st:
         return
     if step == "name":
@@ -247,6 +288,7 @@ def setup(bot, *, q, gate, back_markup, missing_channels, send_sub_required):
     _missing = missing_channels
     _send_sub = send_sub_required
 
+
     def allowed(c_or_m):
         uid = c_or_m.from_user.id
         if gate(uid):
@@ -275,19 +317,29 @@ def setup(bot, *, q, gate, back_markup, missing_channels, send_sub_required):
         if action[1] == "skip" and len(action) == 3:
             _skip(chat_id, uid, action[2])
 
-    @bot.message_handler(content_types=["video", "document"],
-                         func=lambda m: m.from_user.id in _state and _state[m.from_user.id]["step"] == "video")
+    @bot.message_handler(
+        content_types=["video", "document"],
+        func=lambda m: (_live(m.from_user.id) or {}).get("step") == "video")
     def msg_video(m):
+        if _blocked(m):
+            return
         if m.content_type == "document" and not (m.document and (m.document.mime_type or "").startswith("video/")):
             return bot.send_message(m.chat.id, VIDEO_PROMPT, reply_markup=_back_kb())
         _on_video(m)
 
-    @bot.message_handler(content_types=["photo"],
-                         func=lambda m: m.from_user.id in _state and _state[m.from_user.id]["step"] == "cover")
+    @bot.message_handler(
+        content_types=["photo"],
+        func=lambda m: (_live(m.from_user.id) or {}).get("step") == "cover")
     def msg_photo(m):
+        if _blocked(m):
+            return
         _on_photo(m)
 
-    @bot.message_handler(content_types=["text"], func=lambda m: m.from_user.id in _state
-                         and not (m.text or "").startswith("/"))
+    @bot.message_handler(
+        content_types=["text"],
+        func=lambda m: _live(m.from_user.id) is not None
+        and not (m.text or "").startswith("/") and not _is_link(m))
     def msg_text(m):
+        if _blocked(m):
+            return
         _on_text(m)
