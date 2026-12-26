@@ -720,6 +720,7 @@ def got_check(message):
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
     uid = message.from_user.id
+    audio_tools.reset(uid)
     ref = None
     parts = message.text.split()
     if len(parts) > 1 and parts[1].isdigit():
